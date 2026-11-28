@@ -158,11 +158,17 @@ done <<<"$USER_CONTRIBUTED_ZIP"
 # 159bf15ccc8e8fd22826a97decc7ff3e786ade209a3ba34c0eb65fcbdc540919; the fake
 # camera serves its extra field byte for byte. The document comes from the
 # report, as the XML is all this corpus tests.
+#
+# The BFS-U3-04S2M is the first USB3 Vision camera in this list, and a second
+# vendor's camera on the USB3 Vision path after the mvBlueFOX3 of backlog
+# TC-27, over a SuperSpeed link (#191). It opened over USB3 Vision and built
+# its nodemap with nothing dropped; the report shows no acquisition.
 #   name<TAB>url<TAB>issue
 USER_CONTRIBUTED_REPORT=$(
   cat <<'EOF'
 Basler_a2A4096_44g5m.xml	https://github.com/user-attachments/files/33539563/viva-report.txt	210
 Basler_acA2440_20gc.xml	https://github.com/user-attachments/files/34870457/viva-report.txt	236
+FLIR_BFS_U3_04S2M.xml	https://github.com/user-attachments/files/35466667/viva-report.txt	191
 EOF
 )
 

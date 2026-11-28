@@ -20,7 +20,7 @@ The Manta and [six-sensor bench](hardware-six-sensor-2026-10-26.md) run the [har
 
 - **TC-12**: the width of `PENDING_ACK`'s timeout field; a capture of a camera that sends one settles it.
 - **TC-24**: how a device answers a heartbeat during a `PENDING_ACK`ed command; the same capture settles it.
-- **TC-27**: USB3 Vision on Linux, a SuperSpeed link, another vendor's camera, and through an unplug mid-stream; one camera has run it, on macOS over USB 2 and on Windows.
+- **TC-27**: USB3 Vision streaming on Linux, over a SuperSpeed link, on another vendor's camera, and through an unplug mid-stream; one camera has streamed, on macOS over USB 2 and on Windows, and a FLIR Blackfly S has opened over SuperSpeed on macOS (#191).
 - **UV-05**: which transfer errors a camera recovers from; a `-vv` log of a stream that hit one settles it.
 - **UV-06**: an event that asks for an acknowledgement the USB3 Vision event interface cannot send.
 - **TC-21**: whether #112's `BAD_ALIGNMENT` reads were event-port registers, as their names and the corpus suggest; needs the reporter's confirmation or XML.

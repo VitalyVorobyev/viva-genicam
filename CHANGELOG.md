@@ -10,6 +10,16 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **zip 9.0.1 → 9.7.3 and url 2.5.8 → 2.5.9**, which clear RUSTSEC-2026-0548
+  and RUSTSEC-2026-0592. The library reads XML archives with `ZipArchive`, not
+  the affected `ZipStreamReader`; url arrives only through zenoh's WebSocket
+  link, in `viva-service` and Viva Studio. The release archives, wheels and
+  Studio bundles carry the patched versions from the next release ([#241]).
+
+[#241]: https://github.com/VitalyVorobyev/viva-genicam/pull/241
+
 ## Releases
 
 | Series | Releases | File |

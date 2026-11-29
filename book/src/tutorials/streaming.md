@@ -56,8 +56,8 @@ runs until Ctrl+C.
 Once a second you get a progress line, and a summary at the end:
 
 ```
-[stream] fps=30.0 Mbps=73.73 complete=30 incomplete=0 missed=0 backpressure=0 resend=0/0/0 bytes=9216000
-Summary: fps=30.0 Mbps=73.73 complete=300 incomplete=0 missed=0 backpressure=0 resend=0/0/0 bytes=92160000
+[stream] fps=30.0 Mbps=73.73 complete=30 incomplete=0 missed=0 backpressure=0 resend=0/0/0 budget_spent=0 bytes=9216000
+Summary: fps=30.0 Mbps=73.73 complete=300 incomplete=0 missed=0 backpressure=0 resend=0/0/0 budget_spent=0 bytes=92160000
 ```
 
 [§4.3](#43-what-the-statistics-tell-you) says what each counter means.
@@ -338,6 +338,7 @@ fate is decided:
 | `resend_requested` | Lost packets asked for again ([§4.6](#46-packet-resend)), each counted once. |
 | `resend_recovered` | Of those, the ones that arrived. |
 | `resend_unavailable` | Of those, the ones the camera said it no longer has. |
+| `resend_budget_spent` | Frames, not packets: those whose requests stopped at the resend budget (a quarter of their packets) with packets still missing. |
 
 So `frames_complete + frames_incomplete + frames_missed + frames_backpressure`
 is the number of frames the camera sent; `frames_lost()` is everything but the
@@ -347,7 +348,8 @@ malformed, an unsupported payload type, an error status, or sent from an
 address that is not the camera's). `packets_size_mismatch` above zero means
 the camera and the host disagree about the packet size — retry with
 `--packet-size 1500`. On the command line, `resend=` shows requested,
-recovered and unavailable.
+recovered and unavailable, and `budget_spent=` the frames that ran out of
+requests.
 
 `incomplete` and `missed` point at the network or the camera; `backpressure`
 points at your code. A frame whose lost packets were resent counts as complete,

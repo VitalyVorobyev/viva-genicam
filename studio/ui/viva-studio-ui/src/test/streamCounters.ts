@@ -15,6 +15,7 @@ export function counters(overrides: Partial<StreamCounters> = {}): StreamCounter
     resend_requested: 0,
     resend_recovered: 0,
     resend_unavailable: 0,
+    resend_budget_spent: 0,
     transfer_errors: 0,
     bytes: 0,
     avg_mbps: 0,

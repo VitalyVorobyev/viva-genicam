@@ -132,6 +132,12 @@ export function StatisticsSection({
               warn={stats.resend_unavailable > 0}
               hint="Packets asked for again that the camera answered it no longer has"
             />
+            <Stat
+              label="Budget spent"
+              value={count(stats.resend_budget_spent)}
+              warn={stats.resend_budget_spent > 0}
+              hint="Frames whose requests stopped at the resend budget with packets still missing; each frame counts once"
+            />
           </StatGroup>
         </>
       ) : (

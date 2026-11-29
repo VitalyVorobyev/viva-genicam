@@ -253,7 +253,7 @@ class FrameStream:
 
 `StreamStats` is a frozen dataclass with every counter of the receive engine —
 `frames_complete`, `frames_incomplete`, `frames_missed`, `frames_lost`,
-`packets_received`, `packets_missing`, `resend_requested`, `resend_recovered`,
+`packets_received`, `packets_missing`, `resend_requested`, `resend_recovered`, `resend_budget_spent`,
 `avg_fps`, `elapsed` and the rest; durations are in seconds.
 
 ## Frame

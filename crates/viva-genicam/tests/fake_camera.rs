@@ -3079,3 +3079,190 @@ async fn test_a_stream_channel_the_camera_lacks_is_refused() {
 
     cam.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// The PayloadSize bound (SR-30)
+// ---------------------------------------------------------------------------
+
+/// Where stream channel 0 sends, read past the protocol: `GevSCPHostPort`'s
+/// port and `GevSCDA`. Both stay 0 until a host configures the channel.
+async fn stream_destination(fake: &viva_fake_gige::FakeCamera) -> (u32, u32) {
+    let word = |b: Vec<u8>| u32::from_be_bytes(b.try_into().expect("four bytes"));
+    (
+        word(fake.peek(0x0D00, 4).await) & 0xFFFF,
+        word(fake.peek(0x0D18, 4).await),
+    )
+}
+
+/// A camera that declares a `PayloadSize` above the bound is refused before
+/// the stream is built: the error names the value and the limit, and the
+/// camera's stream channel is never pointed at the host, so nothing is sent
+/// and no buffer is sized from it. The limit is a knob, both ways.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payload_size_above_the_bound_is_refused_before_the_stream_starts() {
+    use viva_genicam::{DEFAULT_MAX_PAYLOAD_SIZE, GenicamError, StreamOptions};
+
+    // 40 000 × 40 000 Mono8: 1.6 GB, which the fake reports as PayloadSize.
+    let cam = common::TestCamera::start_with(|b| b.width(40_000).height(40_000)).await;
+    let device = discover_fake().await;
+    let mut camera = connect_gige(&device).await.expect("connect");
+    let declared: u64 = camera
+        .get("PayloadSize")
+        .expect("PayloadSize")
+        .parse()
+        .expect("an integer");
+    assert_eq!(declared, 1_600_000_000);
+
+    let refused = camera.open_stream(StreamOptions::new());
+    match refused {
+        Err(GenicamError::PayloadTooLarge { size, limit }) => {
+            assert_eq!((size, limit), (declared, DEFAULT_MAX_PAYLOAD_SIZE as u64));
+            let message = GenicamError::PayloadTooLarge { size, limit }.to_string();
+            assert!(
+                message.contains("1600000000") && message.contains(&limit.to_string()),
+                "{message}"
+            );
+        }
+        Err(other) => panic!("refused for the wrong reason: {other}"),
+        Ok(_) => panic!("a 1.6 GB PayloadSize was accepted"),
+    }
+    assert_eq!(stream_destination(cam.fake()).await, (0, 0));
+    assert_eq!(cam.fake().blocks_sent(), 0);
+
+    // Raised past the declared size, the same camera streams.
+    let frames = camera
+        .open_stream(StreamOptions::new().max_payload_size(2 << 30))
+        .expect("within a raised bound");
+    assert_ne!(stream_destination(cam.fake()).await.0, 0);
+    drop(frames);
+    drop(camera);
+    cam.stop().await;
+}
+
+/// The bound applies to whatever `PayloadSize` the stream is given: lowered
+/// below a 640 × 480 frame, it refuses one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lowered_payload_bound_refuses_an_ordinary_frame() {
+    use viva_genicam::{GenicamError, StreamOptions};
+
+    let cam = common::TestCamera::start().await;
+    let device = discover_fake().await;
+    let mut camera = connect_gige(&device).await.expect("connect");
+    let refused = camera.open_stream(StreamOptions::new().max_payload_size(300_000));
+    assert!(
+        matches!(
+            refused,
+            Err(GenicamError::PayloadTooLarge {
+                size: 307_200,
+                limit: 300_000
+            })
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(stream_destination(cam.fake()).await, (0, 0));
+    drop(camera);
+    cam.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// A session right after another one (SR-33)
+// ---------------------------------------------------------------------------
+
+/// One session as the Python suite runs it: connect, open a stream with
+/// `options`, start, take `frames` frames, stop, and drop the stream and the
+/// camera.
+fn one_session(options: viva_genicam::StreamOptions, frames: usize) {
+    let info = gige::DeviceInfo::from_ip(std::net::Ipv4Addr::LOCALHOST);
+    let mut camera = viva_genicam::blocking::connect(&info).expect("connect");
+    let mut stream = camera.open_stream(options).expect("open the stream");
+    camera.acquisition_start().expect("start");
+    for n in 0..frames {
+        stream
+            .next_frame_blocking(Duration::from_secs(5))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "frame {n}: {err}; at {} bytes a packet: {:?}",
+                    stream.params().packet_size,
+                    stream.stats()
+                )
+            })
+            .expect("the stream is open");
+    }
+    camera.acquisition_stop().expect("stop");
+    drop(stream);
+    drop(camera);
+}
+
+/// SR-33: a session that streams with an auto packet size immediately after
+/// earlier sessions closed still gets its frames. It did not: the fake had
+/// started an acquisition of its own on the previous session's stop
+/// (`a_stopped_camera_sends_nothing_until_it_is_started_again`), the probe
+/// took that acquisition's 44-byte leader for the 16 384-byte test packet
+/// (`only_a_datagram_of_the_requested_size_answers_a_test_packet`), and a
+/// path that carries 9 244 bytes lost every data packet. Either fix alone
+/// makes this pass.
+#[test]
+fn a_stream_right_after_another_session_gets_frames() {
+    use viva_genicam::StreamOptions;
+
+    let fake_runtime = tokio::runtime::Runtime::new().expect("runtime for the fake");
+    let cam = fake_runtime.block_on(common::TestCamera::start());
+    let explicit = || {
+        StreamOptions::new()
+            .iface(loopback_iface())
+            .packet_size(1500)
+    };
+    for _ in 0..3 {
+        one_session(explicit(), 1);
+        one_session(explicit(), 3);
+        let auto = StreamOptions::new()
+            .iface(loopback_iface())
+            .auto_packet_size();
+        one_session(auto, 1);
+    }
+    fake_runtime.block_on(cam.stop());
+}
+
+/// SR-33's cause in the fake: an AcquisitionStart that reached a sender still
+/// finishing the previous acquisition left a wake-up behind, and the next
+/// AcquisitionStop then started a new acquisition by itself — block 1 again,
+/// sent to whichever host configured the channel next. After a stop the
+/// camera sends nothing until it is started again.
+#[test]
+fn a_stopped_camera_sends_nothing_until_it_is_started_again() {
+    use viva_genicam::StreamOptions;
+
+    let fake_runtime = tokio::runtime::Runtime::new().expect("runtime for the fake");
+    let cam = fake_runtime.block_on(common::TestCamera::start());
+    let info = gige::DeviceInfo::from_ip(std::net::Ipv4Addr::LOCALHOST);
+    let mut camera = viva_genicam::blocking::connect(&info).expect("connect");
+    let mut stream = camera
+        .open_stream(
+            StreamOptions::new()
+                .iface(loopback_iface())
+                .packet_size(1500),
+        )
+        .expect("open the stream");
+    for _ in 0..2 {
+        camera.acquisition_start().expect("start");
+        stream
+            .next_frame_blocking(Duration::from_secs(5))
+            .expect("a frame")
+            .expect("the stream is open");
+        // Stopped and started again within one frame interval of the fake's
+        // 30 fps: the sender has not yet seen the stop.
+        camera.acquisition_stop().expect("stop");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let after_stop = cam.fake().blocks_sent();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        cam.fake().blocks_sent(),
+        after_stop,
+        "the fake kept sending after AcquisitionStop"
+    );
+    drop(stream);
+    drop(camera);
+    fake_runtime.block_on(cam.stop());
+}

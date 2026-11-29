@@ -33,7 +33,8 @@ const EWMA_ALPHA: f64 = 0.2;
 /// however many requests it took, and then at most once more: in
 /// `resend_recovered` if it arrived, in `resend_unavailable` if the camera
 /// said it no longer has it. What is left was neither — lost again, or its
-/// frame closed first.
+/// frame closed first. `resend_budget_spent` counts blocks, not packets: those
+/// whose requests stopped at the budget with packets still missing.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct StreamStats {
@@ -79,6 +80,10 @@ pub struct StreamStats {
     pub resend_recovered: u64,
     /// Packets asked for again that the camera answered it no longer has.
     pub resend_unavailable: u64,
+    /// Blocks whose requests stopped at the resend budget, a share of their
+    /// packets, with packets still missing that were then not asked for.
+    /// Each block counts once.
+    pub resend_budget_spent: u64,
     /// USB3 Vision: transfers that failed — a stall, a fault — and that the
     /// stream recovered from by resetting its endpoint, at the cost of the
     /// block in progress. 0 on GigE Vision.
@@ -167,6 +172,7 @@ struct StatsInner {
     resend_requested: AtomicU64,
     resend_recovered: AtomicU64,
     resend_unavailable: AtomicU64,
+    resend_budget_spent: AtomicU64,
     transfer_errors: AtomicU64,
     bytes: AtomicU64,
     rates: Mutex<Rates>,
@@ -210,6 +216,7 @@ impl StreamStatsAccumulator {
                 resend_requested: zero(),
                 resend_recovered: zero(),
                 resend_unavailable: zero(),
+                resend_budget_spent: zero(),
                 transfer_errors: zero(),
                 bytes: zero(),
                 rates: Mutex::new(Rates {
@@ -282,6 +289,11 @@ impl StreamStatsAccumulator {
     /// The camera answered that it no longer has `count` packets asked for.
     pub(crate) fn record_resend_unavailable(&self, count: u64) {
         add(&self.inner.resend_unavailable, count);
+    }
+
+    /// A block's requests reached the resend budget.
+    pub(crate) fn record_resend_budget_spent(&self) {
+        add(&self.inner.resend_budget_spent, 1);
     }
 
     /// A frame closed incomplete without `count` of its packets.
@@ -378,6 +390,7 @@ impl StreamStatsAccumulator {
             resend_requested: get(&inner.resend_requested),
             resend_recovered: get(&inner.resend_recovered),
             resend_unavailable: get(&inner.resend_unavailable),
+            resend_budget_spent: get(&inner.resend_budget_spent),
             transfer_errors: get(&inner.transfer_errors),
             bytes: get(&inner.bytes),
             last_frame_dt: rates.last_frame_dt,
@@ -409,6 +422,7 @@ mod tests {
         stats.record_resend_requested(3);
         stats.record_resend_recovered();
         stats.record_resend_unavailable(1);
+        stats.record_resend_budget_spent();
         let snap = stats.clone().snapshot();
         assert_eq!(snap.frames_complete, 2);
         assert_eq!(snap.bytes, 200);
@@ -423,6 +437,7 @@ mod tests {
             ),
             (3, 1, 1)
         );
+        assert_eq!(snap.resend_budget_spent, 1);
         assert_eq!(snap.packets_duplicate, 1);
         assert_eq!(snap.packets_ignored_late, 1);
     }

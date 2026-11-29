@@ -160,6 +160,11 @@ resend_recovered: number,
  */
 resend_unavailable: number,
 /**
+ * Blocks whose requests stopped at the resend budget with packets still
+ * missing. Each block counts once.
+ */
+resend_budget_spent: number,
+/**
  * USB3 Vision: transfers that failed — a stall, a fault — and that the
  * stream recovered from by resetting its endpoint, at the cost of the
  * block in progress. 0 on GigE Vision.

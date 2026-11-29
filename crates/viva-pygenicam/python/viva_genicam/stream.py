@@ -43,6 +43,8 @@ class StreamStats:
     resend_requested: int
     resend_recovered: int
     resend_unavailable: int
+    #: Blocks whose requests stopped at the resend budget, each counted once.
+    resend_budget_spent: int
     #: USB3 Vision: failed transfers recovered from by resetting the endpoint.
     transfer_errors: int
     bytes: int

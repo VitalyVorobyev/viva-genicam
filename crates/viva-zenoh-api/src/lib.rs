@@ -847,6 +847,9 @@ pub struct StreamCounters {
     pub resend_recovered: u64,
     /// Packets asked for again that the camera answered it no longer has.
     pub resend_unavailable: u64,
+    /// Blocks whose requests stopped at the resend budget with packets still
+    /// missing. Each block counts once.
+    pub resend_budget_spent: u64,
     /// USB3 Vision: transfers that failed — a stall, a fault — and that the
     /// stream recovered from by resetting its endpoint, at the cost of the
     /// block in progress. 0 on GigE Vision.
@@ -887,6 +890,7 @@ impl From<&viva_genicam::StreamStats> for StreamCounters {
             resend_requested: stats.resend_requested,
             resend_recovered: stats.resend_recovered,
             resend_unavailable: stats.resend_unavailable,
+            resend_budget_spent: stats.resend_budget_spent,
             transfer_errors: stats.transfer_errors,
             bytes: stats.bytes,
             avg_mbps: stats.avg_mbps,
@@ -1491,6 +1495,7 @@ mod tests {
         stats.resend_requested = 7;
         stats.resend_recovered = 8;
         stats.resend_unavailable = 9;
+        stats.resend_budget_spent = 10;
         stats.transfer_errors = 11;
         stats.bytes = 12_345;
         stats.avg_mbps = 98.5;
@@ -1525,9 +1530,10 @@ mod tests {
                 wire.resend_requested,
                 wire.resend_recovered,
                 wire.resend_unavailable,
+                wire.resend_budget_spent,
                 wire.transfer_errors,
             ),
-            (7, 8, 9, 11)
+            (7, 8, 9, 10, 11)
         );
         assert_eq!(wire.bytes, 12_345);
         assert_eq!(wire.avg_mbps, 98.5);

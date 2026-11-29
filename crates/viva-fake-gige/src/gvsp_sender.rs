@@ -68,7 +68,15 @@ pub(crate) struct SenderShared {
 
 /// Run the GVSP frame sender loop.
 ///
-/// Waits for `acq_start_notify`, then streams frames until `stop_flag` is set.
+/// Streams frames while `stop_flag` is clear: AcquisitionStart clears it and
+/// wakes the sender through `acq_start_notify`, AcquisitionStop sets it.
+///
+/// The flag, not the wake-up, says whether to stream. A start that reaches a
+/// sender still finishing the previous acquisition leaves a wake-up stored in
+/// the `Notify`; were that wake-up obeyed, the stop that follows would start
+/// an acquisition nobody asked for, streaming to whichever host configures the
+/// channel next (backlog SR-33). A camera streams only between AcquisitionStart
+/// and AcquisitionStop (SFNC's acquisition control features).
 /// Every block built counts in `blocks_sent`, including one the script then
 /// drops whole: that is a block the camera produced and the host never saw.
 pub(crate) async fn run(
@@ -88,10 +96,11 @@ pub(crate) async fn run(
         link_down,
     } = shared;
     loop {
-        // Wait for acquisition start.
-        acq_start_notify.notified().await;
+        // Wait for acquisition start. A stale wake-up only re-reads the flag.
+        while stop_flag.load(Ordering::SeqCst) {
+            acq_start_notify.notified().await;
+        }
         info!("GVSP streaming started");
-        stop_flag.store(false, Ordering::SeqCst);
 
         // GVSP leaves from the camera's own address, as on a real device; a
         // receiver that accepts only the camera as a source depends on it.

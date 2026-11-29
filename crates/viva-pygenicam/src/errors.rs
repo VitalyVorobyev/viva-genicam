@@ -63,6 +63,7 @@ pub(crate) fn to_py(err: GenicamError) -> PyErr {
         | GenicamError::NotInControl(_)
         | GenicamError::PacketTooSmall { .. }
         | GenicamError::PacketTooLarge { .. }
+        | GenicamError::PayloadTooLarge { .. }
         | GenicamError::StreamChannel { .. }
         | GenicamError::PacketDelay { .. }
         | GenicamError::NoInterface

@@ -132,3 +132,15 @@ remains the workaround on that link. This ADR does not depend on the answer —
 preserve-by-default stands on the overwrite-on-every-Start complaint alone — but
 the Default row's probe column does, and should be revisited if the answer is
 no.
+
+## Amendment — 2026-11 (SR-33)
+
+A probe is answered only by a datagram whose UDP payload is the size asked
+for less the 28 bytes of IPv4 and UDP headers; any other datagram on the
+stream socket is discarded while the probe waits. Before, any datagram
+counted: on the fake, a GVSP leader from an acquisition that should not have
+been running passed a 16,384-byte probe on a path that carries 9,244 bytes,
+and the stream that followed lost every data packet. aravis discards late
+packets by the same length test (`test_packet_check`) — corroboration only.
+Whether every camera's test packet has exactly that length is open (backlog
+SR-34); one that does not is treated as a camera that does not answer probes.

@@ -28,6 +28,16 @@ release opens with what to read before upgrading.
   on the fake camera a pulled cable took 9.3 s to show while streaming. It
   now takes the keepalive's verdict, and probes on its own only while the
   device is free ([#245]).
+- **The packet-size probe no longer takes a stray datagram for its test
+  packet.** Any datagram that reached the stream socket while it waited
+  counted as an answer, so a GVSP packet of an acquisition still running
+  could pass a size the path does not carry, and the stream then lost every
+  data packet. Only a datagram of the size asked for answers now ([#PR]).
+- **`viva-fake-gige` no longer starts an acquisition by itself.** An
+  AcquisitionStart that reached the fake while it was finishing the previous
+  acquisition made the next AcquisitionStop start a new one, streaming to the
+  next host that configured the channel; `FakeGigeCamera` in Python is the
+  same fake ([#PR]).
 
 ### Added
 
@@ -35,6 +45,16 @@ release opens with what to read before upgrading.
   counts the keepalive probes in a row a camera left unanswered, so an
   application can tell the camera is gone without sending a probe of its own;
   the second takes the device lock only if it is free ([#245]).
+- **`StreamOptions::max_payload_size`.** A stream refuses a `PayloadSize`
+  above it — 1 GiB by default (`DEFAULT_MAX_PAYLOAD_SIZE`) — with
+  `GenicamError::PayloadTooLarge`, naming the value and the limit, before the
+  stream channel is configured, instead of allocating every frame buffer at
+  that size. A camera whose frames really are larger must raise it ([#PR]).
+- **`StreamStats::resend_budget_spent`** counts frames whose resend requests
+  stopped at the budget (a quarter of their packets) with packets still
+  missing, so a frame lost to the budget can be told from one lost to the
+  camera. camctl's stream line (`budget_spent=`), Viva Studio's statistics,
+  the Zenoh `StreamCounters` and Python's `StreamStats` show it ([#PR]).
 
 ### Changed
 

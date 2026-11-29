@@ -3,6 +3,8 @@
 //! receive BIND WIDTH HEIGHT FRAMES TIMEOUT_S OUTPUT.json [async|blocking [PAUSE_AT_FRAME PAUSE_US]]
 //! send DEST WIDTH HEIGHT FPS FRAMES PACKET_GAP_US
 //! Run each receiver under the OS time/profiler tool; sender CPU is separate.
+//! `STREAM_PERF_PACKET_SIZE` (default 1500) sets `GevSCPSPacketSize` for both;
+//! `STREAM_PERF_SENDERS` (default 1) splits each frame across sender threads.
 use std::{
     error::Error,
     io::Write,
@@ -32,6 +34,10 @@ fn wait_until(deadline: Instant) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    let packet_size: u32 = match std::env::var("STREAM_PERF_PACKET_SIZE") {
+        Ok(text) => text.parse()?,
+        Err(_) => 1500,
+    };
     let width: u32 = arg(&args, 3)?;
     let height: u32 = arg(&args, 4)?;
     let size = (width as usize)
@@ -51,27 +57,59 @@ async fn main() -> Result<()> {
                 return Err("invalid rate/count".into());
             }
             let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            let mut packets =
-                block_datagrams(&BlockSpec::image(1, width, height, MONO8, 1500), &data);
-            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            let packets = block_datagrams(
+                &BlockSpec::image(1, width, height, MONO8, packet_size),
+                &data,
+            );
+            let packets_per_frame = packets.len();
+            // One loopback sender thread tops out below the receiver; several,
+            // each sending every n-th packet of each frame, load it harder.
+            let senders: usize = match std::env::var("STREAM_PERF_SENDERS") {
+                Ok(text) => text.parse()?,
+                Err(_) => 1,
+            };
             let start = Instant::now();
             let gap = Duration::from_secs_f64(gap_us / 1e6);
-            for frame in 0..count {
-                wait_until(start + Duration::from_secs_f64(frame as f64 / fps));
-                let id = (frame % 65535 + 1) as u16;
-                let mut packet_due = Instant::now();
-                for packet in &mut packets {
-                    packet.bytes[2..4].copy_from_slice(&id.to_be_bytes());
-                    if !gap.is_zero() {
-                        wait_until(packet_due);
-                        packet_due += gap;
-                    }
-                    socket.send_to(&packet.bytes, dest)?;
+            // The lanes start each frame together: a lane running frames
+            // ahead would put more blocks in flight than the engine keeps.
+            let barrier = std::sync::Barrier::new(senders.max(1));
+            std::thread::scope(|scope| -> Result<()> {
+                let barrier = &barrier;
+                let mut workers = Vec::new();
+                for lane in 0..senders.max(1) {
+                    let mut packets: Vec<_> = packets
+                        .iter()
+                        .skip(lane)
+                        .step_by(senders.max(1))
+                        .cloned()
+                        .collect();
+                    workers.push(scope.spawn(move || -> std::io::Result<()> {
+                        let socket = UdpSocket::bind("127.0.0.1:0")?;
+                        for frame in 0..count {
+                            barrier.wait();
+                            wait_until(start + Duration::from_secs_f64(frame as f64 / fps));
+                            let id = (frame % 65535 + 1) as u16;
+                            let mut packet_due = Instant::now();
+                            for packet in &mut packets {
+                                packet.bytes[2..4].copy_from_slice(&id.to_be_bytes());
+                                if !gap.is_zero() {
+                                    wait_until(packet_due);
+                                    packet_due += gap;
+                                }
+                                socket.send_to(&packet.bytes, dest)?;
+                            }
+                        }
+                        Ok(())
+                    }));
                 }
-            }
+                for worker in workers {
+                    worker.join().map_err(|_| "sender thread panicked")??;
+                }
+                Ok(())
+            })?;
             println!(
                 "{}",
-                serde_json::json!({"sent":count,"elapsed_s":start.elapsed().as_secs_f64(),"width":width,"height":height,"requested_fps":fps,"packet_gap_us":gap_us,"packets_per_frame":packets.len()})
+                serde_json::json!({"sent":count,"elapsed_s":start.elapsed().as_secs_f64(),"width":width,"height":height,"requested_fps":fps,"packet_gap_us":gap_us,"packets_per_frame":packets_per_frame,"packet_size":packet_size,"senders":senders})
             );
         }
         Some("receive") => {
@@ -94,7 +132,7 @@ async fn main() -> Result<()> {
             let pause_us: u64 = args.get(10).map_or(Ok(0), |s| s.parse())?;
             let socket = UdpSocket::bind(bind)?;
             let address = socket.local_addr()?;
-            let mut stream = FrameStream::from_socket(socket, 1500)?;
+            let mut stream = FrameStream::from_socket(socket, packet_size)?;
             stream.set_payload_size(Some(size));
             println!("READY {address}");
             std::io::stdout().flush()?;
@@ -175,7 +213,7 @@ async fn main() -> Result<()> {
                 && stats.frames_incomplete == 0
                 && stats.frames_missed == 0
                 && stats.frames_backpressure == 0;
-            let result = serde_json::json!({"delivery_mode":if blocking {"blocking"} else {"async"},"pause_at_frame":pause_at,"pause_us":pause_us,"max_delivery_gap_ms":max_delivery_gap.as_secs_f64()*1000.0,"last_block_id":last_block_id,"passed":passed,"pid":std::process::id(),"width":width,"height":height,"expected":expected,"received":received,"bad_frames":bad,"elapsed_s":elapsed,"fps":received.saturating_sub(1) as f64 / elapsed,"complete":stats.frames_complete,"incomplete":stats.frames_incomplete,"missed":stats.frames_missed,"backpressure":stats.frames_backpressure,"packets_received":stats.packets_received,"packets_missing":stats.packets_missing,"resend_requested":stats.resend_requested,"resend_recovered":stats.resend_recovered});
+            let result = serde_json::json!({"delivery_mode":if blocking {"blocking"} else {"async"},"pause_at_frame":pause_at,"pause_us":pause_us,"max_delivery_gap_ms":max_delivery_gap.as_secs_f64()*1000.0,"last_block_id":last_block_id,"passed":passed,"pid":std::process::id(),"width":width,"height":height,"expected":expected,"received":received,"bad_frames":bad,"elapsed_s":elapsed,"fps":received.saturating_sub(1) as f64 / elapsed,"complete":stats.frames_complete,"incomplete":stats.frames_incomplete,"missed":stats.frames_missed,"backpressure":stats.frames_backpressure,"packets_received":stats.packets_received,"packets_missing":stats.packets_missing,"resend_requested":stats.resend_requested,"resend_recovered":stats.resend_recovered,"packet_size":packet_size,"packets_per_second":stats.packets_received as f64 / elapsed,"payload_mbps":(received as f64 * size as f64 * 8.0) / elapsed / 1e6});
             std::fs::write(output, serde_json::to_vec_pretty(&result)?)?;
             println!("{result}");
             if !passed {

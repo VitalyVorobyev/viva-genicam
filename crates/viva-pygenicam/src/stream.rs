@@ -84,7 +84,7 @@ fn timed<T>(result: Result<T, GenicamError>) -> PyResult<T> {
 /// `StreamStats` as a dict of its fields; durations in seconds.
 fn stats_dict<'py>(py: Python<'py>, stats: &StreamStats) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    let counters: [(&str, u64); 22] = [
+    let counters: [(&str, u64); 23] = [
         ("frames_complete", stats.frames_complete),
         ("frames_incomplete", stats.frames_incomplete),
         ("frames_missed", stats.frames_missed),
@@ -112,6 +112,7 @@ fn stats_dict<'py>(py: Python<'py>, stats: &StreamStats) -> PyResult<Bound<'py, 
         ("resend_requested", stats.resend_requested),
         ("resend_recovered", stats.resend_recovered),
         ("resend_unavailable", stats.resend_unavailable),
+        ("resend_budget_spent", stats.resend_budget_spent),
         ("transfer_errors", stats.transfer_errors),
         ("bytes", stats.bytes),
         ("frames_lost", stats.frames_lost()),

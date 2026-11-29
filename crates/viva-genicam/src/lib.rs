@@ -93,6 +93,7 @@ mod standard;
 mod stream;
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1204,6 +1205,9 @@ pub struct GigeRegisterIo {
     /// reports a loss here.
     control: Arc<tokio::sync::watch::Sender<ControlState>>,
     keepalive: Mutex<Option<Keepalive>>,
+    /// Keepalive probes in a row the camera left unanswered; see
+    /// [`keepalive_unanswered`](Self::keepalive_unanswered).
+    unanswered: Arc<AtomicU32>,
     /// The runtime `handle` belongs to, when the transport owns it
     /// ([`connect_gige`] from a current-thread runtime, [`blocking::connect`]).
     /// Shut down after control is released, when the transport is dropped.
@@ -1269,6 +1273,7 @@ impl GigeRegisterIo {
             device: Arc::new(Mutex::new(device)),
             control: Arc::new(tokio::sync::watch::channel(state).0),
             keepalive: Mutex::new(None),
+            unanswered: Arc::new(AtomicU32::new(0)),
             runtime: None,
         }
     }
@@ -1288,6 +1293,22 @@ impl GigeRegisterIo {
     /// privilege is reported here, not only logged.
     pub fn watch_control(&self) -> tokio::sync::watch::Receiver<ControlState> {
         self.control.subscribe()
+    }
+
+    /// How many keepalive probes in a row the camera has left unanswered,
+    /// each after all its retries; 0 while it answers, and for a session
+    /// with no keepalive ([`monitor`](Self::monitor)).
+    ///
+    /// A camera that stopped answering (cable pulled, power lost) shows here
+    /// once one probe has run out of retries, without the caller sending
+    /// anything of its own. A probe of the caller's own would wait for the
+    /// device lock behind the keepalive's retries, then retry as long again.
+    /// A refusal (`ACCESS_DENIED`) is an answer and does not count; a lost
+    /// privilege is [`control_state`](Self::control_state)'s to report. The
+    /// count changes only while the device lock is held, so a caller holding
+    /// it sees the verdict of every probe finished so far.
+    pub fn keepalive_unanswered(&self) -> u32 {
+        self.unanswered.load(Ordering::Acquire)
     }
 
     /// Check an owned control session now, using only reads of the control
@@ -1401,6 +1422,18 @@ impl GigeRegisterIo {
             .map_err(|_| GenicamError::Panicked("a thread holding the camera's device lock"))
     }
 
+    /// [`lock_device`](Self::lock_device) without waiting: `None` while
+    /// another operation, the keepalive included, holds the device.
+    pub fn try_lock_device(&self) -> Result<Option<MutexGuard<'_, GigeDevice>>, GenicamError> {
+        match self.device.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => Err(GenicamError::Panicked(
+                "a thread holding the camera's device lock",
+            )),
+        }
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, GigeDevice>, GenApiError> {
         self.device.lock().map_err(|_| {
             GenApiError::io(GenicamError::Panicked(
@@ -1418,11 +1451,13 @@ impl GigeRegisterIo {
             return;
         }
         let (stop, stopped) = tokio::sync::watch::channel(false);
+        self.unanswered.store(0, Ordering::Release);
         let task = spawn_keepalive(
             self.handle.clone(),
             Arc::downgrade(&self.device),
             stopped,
             self.control.clone(),
+            self.unanswered.clone(),
         );
         *keepalive = Some(Keepalive { stop, task });
     }
@@ -1725,6 +1760,7 @@ fn spawn_keepalive(
     device: std::sync::Weak<Mutex<GigeDevice>>,
     mut stopped: tokio::sync::watch::Receiver<bool>,
     control: Arc<tokio::sync::watch::Sender<ControlState>>,
+    unanswered: Arc<AtomicU32>,
 ) -> tokio::task::JoinHandle<()> {
     handle.clone().spawn(async move {
         let reported = on_blocking_pool(&handle, &device, &mut stopped, |handle, dev, stopped| {
@@ -1777,15 +1813,33 @@ fn spawn_keepalive(
                 _ = stopped.changed() => return,
                 _ = ticker.tick() => {}
             }
-            let pinged = on_blocking_pool(&handle, &device, &mut stopped, |handle, dev, stopped| {
-                handle.block_on(async {
-                    tokio::select! {
-                        biased;
-                        _ = stopped.changed() => Err("keepalive stopped".to_string()),
-                        result = dev.ping_control_channel() => result.map_err(|err| err.to_string()),
+            let unanswered = unanswered.clone();
+            let pinged = on_blocking_pool(
+                &handle,
+                &device,
+                &mut stopped,
+                move |handle, dev, stopped| {
+                    let result = handle.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = stopped.changed() => None,
+                            result = dev.ping_control_channel() => Some(result),
+                        }
+                    });
+                    // Counted while the device is still locked: see
+                    // `GigeRegisterIo::keepalive_unanswered`.
+                    match &result {
+                        Some(Err(gige::GigeError::Timeout)) => {
+                            unanswered.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Some(_) => unanswered.store(0, Ordering::Release),
+                        None => {}
                     }
-                })
-            })
+                    result
+                        .ok_or_else(|| "keepalive stopped".to_string())?
+                        .map_err(|err| err.to_string())
+                },
+            )
             .await;
             match pinged {
                 None => {

@@ -111,3 +111,45 @@ async fn the_transport_keepalive_holds_control_privilege_through_an_idle_period(
          (ccp=0x{privilege:08x}); the transport keepalive is not running"
     );
 }
+
+/// A camera that stops answering shows in `keepalive_unanswered` without the
+/// caller sending anything of its own, and the next answer clears it. Viva
+/// Studio's own probe, queued behind the keepalive's retries, made a pulled
+/// cable take up to 11 s to notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_keepalive_is_counted_until_the_camera_answers() {
+    let cam = start_camera().await;
+    let info = discover_fake().await;
+    let camera = connect_gige(&info).await.expect("connect failed");
+    let transport = camera.transport();
+
+    tokio::time::sleep(IDLE / 2).await;
+    assert_eq!(transport.keepalive_unanswered(), 0, "the fake answers");
+
+    cam.fake().unplug();
+    let counted = tokio::time::timeout(Duration::from_secs(10), async {
+        while transport.keepalive_unanswered() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(counted.is_ok(), "no unanswered keepalive counted in 10 s");
+    assert_eq!(transport.control_state(), viva_genicam::ControlState::Held);
+
+    // Silent for longer than its window, the fake has taken privilege back:
+    // the next probe is answered, with CCP clear.
+    cam.fake().plug_in();
+    let answered = tokio::time::timeout(Duration::from_secs(10), async {
+        while transport.control_state() == viva_genicam::ControlState::Held {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(answered.is_ok(), "the keepalive never heard back");
+    assert_eq!(transport.control_state(), viva_genicam::ControlState::Lost);
+    assert_eq!(
+        transport.keepalive_unanswered(),
+        0,
+        "an answer clears the count"
+    );
+}

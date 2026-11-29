@@ -8,6 +8,8 @@
 use std::time::Duration;
 
 use viva_genicam::genapi::{Configuration, LoadReport, RegisterIo};
+use viva_genicam::gencp::StatusCode;
+use viva_genicam::gige::{GigeError, GigeStatus};
 use viva_genicam::u3v::UsbTransfer;
 use viva_genicam::{
     COMMAND_TIMEOUT, Camera, ControlState, Event, EventConfiguration, EventRestoreReport,
@@ -182,30 +184,66 @@ fn image_format_of<R: RegisterIo>(camera: &Camera<R>) -> (u32, u32, String) {
     )
 }
 
+/// The health of a session that holds control.
+///
+/// Its keepalive already probes the camera every few hundred milliseconds.
+/// A probe of our own would wait for the device lock behind that probe's
+/// retries and then retry as long again, so a pulled cable took 7 to 11 s to
+/// show. An unanswered keepalive is therefore the verdict, and our own probe
+/// runs only while the device is free. That probe is what
+/// records an exclusive takeover as Lost: the keepalive only logs the
+/// `ACCESS_DENIED` such a camera answers.
+fn held_health(transport: &GigeRegisterIo) -> Result<ControlState, String> {
+    let unanswered = |count: u32| {
+        format!("the camera stopped answering: {count} keepalive probe(s) went unanswered")
+    };
+    match transport.keepalive_unanswered() {
+        0 => {}
+        count => return Err(unanswered(count)),
+    }
+    let probe = {
+        let Some(mut device) = transport.try_lock_device().map_err(|e| e.to_string())? else {
+            return Ok(ControlState::Held);
+        };
+        // Again under the lock, which the keepalive holds while it counts.
+        match transport.keepalive_unanswered() {
+            0 => {}
+            count => return Err(unanswered(count)),
+        }
+        let timeout = device.control_timeout();
+        device.set_control_timeout(Duration::from_millis(250));
+        let probe = tokio::runtime::Handle::current().block_on(device.ping_control_channel());
+        device.set_control_timeout(timeout);
+        probe
+    };
+    match probe {
+        Ok(true) => Ok(transport.control_state()),
+        // The transport records the loss, stops its keepalive, and keeps Drop
+        // from releasing the new owner's control.
+        Ok(false) | Err(GigeError::Status(GigeStatus::Common(StatusCode::AccessDenied))) => {
+            transport.refresh_control_state().map_err(|e| e.to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 impl Device for Camera<GigeRegisterIo> {
     fn health(&mut self) -> Result<ControlState, String> {
         let state = self.transport().control_state();
+        if state == ControlState::Held {
+            return held_health(self.transport());
+        }
         let timeout = {
             let mut device = self.transport().lock_device().map_err(|e| e.to_string())?;
             let timeout = device.control_timeout();
             device.set_control_timeout(Duration::from_millis(250));
             timeout
         };
-        let result = if state == ControlState::Held {
-            // This shared facade probe records an exclusive takeover as Lost,
-            // stops its keepalive, and prevents Drop from releasing its owner.
-            self.transport()
-                .refresh_control_state()
-                .map_err(|e| e.to_string())
-        } else {
+        let result = {
             let mut device = self.transport().lock_device().map_err(|e| e.to_string())?;
             match tokio::runtime::Handle::current().block_on(device.read_register_or_mem(0, 4)) {
                 Ok(_) => Ok(state),
-                Err(viva_genicam::gige::GigeError::Status(
-                    viva_genicam::gige::GigeStatus::Common(
-                        viva_genicam::gencp::StatusCode::AccessDenied,
-                    ),
-                )) => Ok(state),
+                Err(GigeError::Status(GigeStatus::Common(StatusCode::AccessDenied))) => Ok(state),
                 Err(error) => Err(error.to_string()),
             }
         };

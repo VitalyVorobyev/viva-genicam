@@ -22,6 +22,19 @@ release opens with what to read before upgrading.
   BFS-U3-04S2M refused that with `INVALID_ADDRESS` (#191), so the report showed
   none of it. The SBRM and SIRM are now read register by register: a refused
   register shows as `??` and is named on a `… refused` line ([#242]).
+- **Viva Studio notices a camera that stopped answering in about 5 s, not 7
+  to 11.** Its own health check, run while holding control, waited for the
+  device lock behind the keepalive's retries and then retried as long again;
+  on the fake camera a pulled cable took 9.3 s to show while streaming. It
+  now takes the keepalive's verdict, and probes on its own only while the
+  device is free ([#PR]).
+
+### Added
+
+- **`GigeRegisterIo::keepalive_unanswered` and `try_lock_device`.** The first
+  counts the keepalive probes in a row a camera left unanswered, so an
+  application can tell the camera is gone without sending a probe of its own;
+  the second takes the device lock only if it is free ([#PR]).
 
 ### Changed
 

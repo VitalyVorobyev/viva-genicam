@@ -120,7 +120,9 @@ describe("CameraEventsPanel", () => {
     view.setPanel(true);
 
     expect(await screen.findByText("Monitoring FrameStart")).toBeTruthy();
-    expect(screen.getByLabelText("FrameStart")).toHaveProperty("checked", true);
+    // The status comes from the context and shows at once; the remounted
+    // panel lists the camera's events again, so the checkbox comes later.
+    expect(await screen.findByLabelText("FrameStart")).toHaveProperty("checked", true);
     const rows = within(screen.getByRole("list", { name: "Received camera events" })).getAllByRole("listitem");
     expect(rows).toHaveLength(1);
   });

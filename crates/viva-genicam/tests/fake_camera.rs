@@ -17,12 +17,11 @@ use viva_genicam::{Camera, GigeRegisterIo, connect_gige, connect_gige_with_xml, 
 
 /// Helper: discover the fake camera via loopback.
 async fn discover_fake() -> gige::DeviceInfo {
-    let devices = gige::discover_all(Duration::from_secs(2))
+    // Unicast to loopback: answered at once, where a broadcast always waits
+    // out its whole window, which cost every test here 2 s.
+    gige::discover_ip(std::net::Ipv4Addr::LOCALHOST, Duration::from_secs(2))
         .await
-        .expect("discovery failed");
-    devices
-        .into_iter()
-        .find(|d| d.ip.is_loopback())
+        .expect("discovery failed")
         .expect("fake camera not found on loopback")
 }
 

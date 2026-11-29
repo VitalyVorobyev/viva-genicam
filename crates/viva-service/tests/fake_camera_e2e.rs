@@ -84,6 +84,15 @@ fn loopback_iface() -> viva_genicam::gige::Iface {
     viva_genicam::gige::Iface::from_ipv4(std::net::Ipv4Addr::LOCALHOST).expect("loopback iface")
 }
 
+/// The fake camera, found by unicast discovery on loopback: answered at once,
+/// where a broadcast always waits out its whole window (2 s a test).
+async fn discover_fake() -> viva_genicam::gige::DeviceInfo {
+    viva_genicam::gige::discover_ip(Ipv4Addr::LOCALHOST, Duration::from_secs(2))
+        .await
+        .expect("discovery failed")
+        .expect("fake camera not found on loopback")
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -124,13 +133,7 @@ async fn e2e_acquisition_roundtrip() {
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
 
     // 2. Discover the fake camera on loopback.
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .expect("discovery failed");
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
 
     // 3. Connect and create DeviceHandle.
     let iface = loopback_iface();
@@ -224,13 +227,7 @@ async fn e2e_acquisition_status_carries_the_stream_counters() {
     let _cam = TestCamera::start().await;
 
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .expect("discovery failed");
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
     let handle = Arc::new(
         DeviceHandle::connect(dev_info, Some(loopback_iface()))
             .await
@@ -295,13 +292,7 @@ async fn e2e_double_start_rejected() {
     let _cam = TestCamera::start().await;
 
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .unwrap();
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .unwrap();
+    let dev_info = &discover_fake().await;
 
     let handle = Arc::new(
         DeviceHandle::connect(dev_info, Some(loopback_iface()))
@@ -338,13 +329,7 @@ async fn e2e_sustained_streaming() {
     let _cam = TestCamera::start().await;
 
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .expect("discovery failed");
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
 
     let handle = Arc::new(
         DeviceHandle::connect(dev_info, Some(loopback_iface()))
@@ -426,13 +411,7 @@ async fn e2e_sustained_streaming() {
 async fn e2e_feature_state_reflects_predicates() {
     let _cam = TestCamera::start().await;
 
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .unwrap();
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
 
     let handle = DeviceHandle::connect(dev_info, Some(loopback_iface()))
         .await
@@ -532,13 +511,7 @@ async fn e2e_feature_state_reflects_predicates() {
 async fn e2e_write_reply_names_what_it_invalidated() {
     let _cam = TestCamera::start().await;
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .unwrap();
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
     let handle = Arc::new(
         DeviceHandle::connect(dev_info, Some(loopback_iface()))
             .await
@@ -593,13 +566,7 @@ async fn e2e_write_reply_names_what_it_invalidated() {
 async fn e2e_report_describes_the_served_camera() {
     let _cam = TestCamera::start().await;
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .unwrap();
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
     let handle = Arc::new(
         DeviceHandle::connect(dev_info, Some(loopback_iface()))
             .await
@@ -650,13 +617,7 @@ async fn e2e_bulk_state_has_one_reply_and_single_node_state_still_works() {
 
     let mut cam = TestCamera::start().await;
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .expect("discovery");
-    let info = devices
-        .iter()
-        .find(|device| device.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera");
+    let info = &discover_fake().await;
     let handle = Arc::new(
         DeviceHandle::connect(info, Some(loopback_iface()))
             .await
@@ -744,13 +705,7 @@ async fn e2e_bulk_state_has_one_reply_and_single_node_state_still_works() {
 async fn e2e_snapshot_reports_write_only_and_command_nodes_without_reading_them() {
     let cam = TestCamera::start().await;
 
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .unwrap();
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
     let handle = DeviceHandle::connect(dev_info, Some(loopback_iface()))
         .await
         .expect("connect failed");
@@ -826,13 +781,7 @@ async fn e2e_event_blocks_are_published_on_their_own_topic() {
     .await;
 
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .expect("discovery failed");
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
     let handle = Arc::new(
         DeviceHandle::connect(dev_info, Some(loopback_iface()))
             .await
@@ -1124,13 +1073,7 @@ async fn e2e_events_are_published_with_their_features_and_stop_restores() {
     let fake = cam.camera.as_ref().unwrap();
 
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .expect("discovery failed");
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
     let handle = Arc::new(
         DeviceHandle::connect(dev_info, Some(loopback_iface()))
             .await
@@ -1245,13 +1188,7 @@ async fn e2e_configuration_and_registers_reach_the_camera() {
     };
 
     let session = Arc::new(zenoh::open(zenoh::Config::default()).await.unwrap());
-    let devices = viva_genicam::gige::discover_all(Duration::from_secs(2))
-        .await
-        .expect("discovery failed");
-    let dev_info = devices
-        .iter()
-        .find(|d| d.ip == Ipv4Addr::LOCALHOST)
-        .expect("fake camera not found on loopback");
+    let dev_info = &discover_fake().await;
     let handle = Arc::new(
         DeviceHandle::connect(dev_info, Some(loopback_iface()))
             .await

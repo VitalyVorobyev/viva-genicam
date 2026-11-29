@@ -267,8 +267,9 @@ impl PyFakeGigeCamera {
         self.port
     }
 
-    /// Run discovery against the loopback address and return the
-    /// matching `GigeDeviceInfo`.
+    /// Ask the fake camera at its own address (unicast discovery) and return
+    /// its `GigeDeviceInfo`. Returns as soon as it answers: a broadcast would
+    /// always wait out the whole `timeout_ms`.
     ///
     /// Raises `TransportError` if the camera isn't running or doesn't
     /// respond within `timeout_ms`.
@@ -276,21 +277,17 @@ impl PyFakeGigeCamera {
     fn device_info(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<PyGigeDeviceInfo> {
         self.running()?;
         let target_ip = self.bind_ip;
-        let devices = py.detach(|| {
+        let found = py.detach(|| {
             runtime().block_on(async move {
-                gige::discover_all(Duration::from_millis(timeout_ms)).await
+                gige::discover_ip(target_ip, Duration::from_millis(timeout_ms)).await
             })
         });
-        let devices = devices.map_err(|e| transport_error(e.to_string()))?;
-        devices
-            .into_iter()
-            .find(|d| d.ip == target_ip)
-            .map(PyGigeDeviceInfo::from)
-            .ok_or_else(|| {
-                transport_error(format!(
-                    "fake camera at {target_ip} did not reply to discovery within {timeout_ms} ms"
-                ))
-            })
+        let found = found.map_err(|e| transport_error(e.to_string()))?;
+        found.map(PyGigeDeviceInfo::from).ok_or_else(|| {
+            transport_error(format!(
+                "fake camera at {target_ip} did not reply to discovery within {timeout_ms} ms"
+            ))
+        })
     }
 
     /// The application holding control privilege, as `"ip:port"`, or `None`.

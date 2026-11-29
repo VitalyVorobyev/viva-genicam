@@ -52,6 +52,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: crates/viva-pygenicam
 
       - name: Cargo fmt
@@ -159,13 +160,21 @@ jobs:
       fail-fast: false
       matrix:
         # Windows too: the wheel is built and published for it (CI-04), and
-        # #57 was a Windows report.
-        os: [ubuntu-latest, macos-15, windows-latest]
-        python: ['3.10', '3.14']
+        # #57 was a Windows report. The wheel is abi3, so every Python runs the
+        # same binary: the oldest and newest supported run on Linux, where a
+        # version-specific break in the Python package itself would show, and
+        # the newest on macOS and Windows.
+        include:
+          - { os: ubuntu-latest, python: '3.10' }
+          - { os: ubuntu-latest, python: '3.14' }
+          - { os: macos-15, python: '3.14' }
+          - { os: windows-latest, python: '3.14' }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}

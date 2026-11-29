@@ -22,6 +22,12 @@ on:
 permissions:
   contents: read
 
+# Line tables only: panics and backtraces keep their file and line, while
+# full debug info made every target directory, link and cache several times
+# larger for nothing CI reads.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -39,6 +45,7 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: studio
 
       # `!cancelled()` so a formatting nit cannot hide a failing test — the
@@ -88,6 +95,7 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: studio/apps/viva-studio-tauri/src-tauri
 
       - name: Cargo fmt
@@ -108,47 +116,3 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: studio/apps/viva-studio-tauri/src-tauri
         run: cargo test
-
-  ui:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-
-      # Vitest's binary runs under Node even when bun starts it, and jsdom 30
-      # (the component tests' DOM) needs Node 22.22.2 or later.
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        working-directory: studio/ui/viva-studio-ui
-        run: bun install --frozen-lockfile
-
-      # `bun run build` is Vite, which strips types without checking them, so
-      # until this step existed nothing in CI type-checked the frontend at all
-      # and 14 real errors accumulated on main (ST-20).
-      - name: Type check
-        working-directory: studio/ui/viva-studio-ui
-        run: bunx tsc --noEmit
-
-      # Oxlint (`.oxlintrc.json`): ESLint's and typescript-eslint's recommended
-      # rules, and the React hooks and React Compiler rules.
-      - name: Lint
-        if: ${{ !cancelled() }}
-        working-directory: studio/ui/viva-studio-ui
-        run: bun run lint
-
-      - name: Test
-        if: ${{ !cancelled() }}
-        working-directory: studio/ui/viva-studio-ui
-        run: bun run test -- --run
-
-      - name: Build
-        if: ${{ !cancelled() }}
-        working-directory: studio/ui/viva-studio-ui
-        run: bun run build

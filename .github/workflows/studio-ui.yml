@@ -1,0 +1,69 @@
+name: Studio UI
+
+# The frontend depends on no Rust crate: only on its own sources and on
+# `src/generated/ipc.ts`, which the Tauri app's tests regenerate into this same
+# tree. So it runs when `studio/ui/` changes, not on every library change as it
+# did inside Studio CI.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "studio/ui/**"
+      - ".github/workflows/studio-ui.yml"
+  pull_request:
+    paths:
+      - "studio/ui/**"
+      - ".github/workflows/studio-ui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      # Vitest's binary runs under Node even when bun starts it, and jsdom 30
+      # (the component tests' DOM) needs Node 22.22.2 or later.
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        working-directory: studio/ui/viva-studio-ui
+        run: bun install --frozen-lockfile
+
+      # `bun run build` is Vite, which strips types without checking them, so
+      # until this step existed nothing in CI type-checked the frontend at all
+      # and 14 real errors accumulated on main (ST-20).
+      - name: Type check
+        working-directory: studio/ui/viva-studio-ui
+        run: bunx tsc --noEmit
+
+      # Oxlint (`.oxlintrc.json`): ESLint's and typescript-eslint's recommended
+      # rules, and the React hooks and React Compiler rules.
+      - name: Lint
+        if: ${{ !cancelled() }}
+        working-directory: studio/ui/viva-studio-ui
+        run: bun run lint
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        working-directory: studio/ui/viva-studio-ui
+        run: bun run test -- --run
+
+      - name: Build
+        if: ${{ !cancelled() }}
+        working-directory: studio/ui/viva-studio-ui
+        run: bun run build

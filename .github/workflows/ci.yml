@@ -1,9 +1,27 @@
 name: CI
 
+# Everything but documentation: a change that only touches Markdown, the book,
+# `docs/` or `changelog/` is checked by `docs.yml` (the book, its includes,
+# every relative link) and runs nothing here. `docs/third-party/` is not
+# documentation: the wheels and archives ship it.
 on:
   push:
     branches: [ main ]
+    paths:
+      - "**"
+      - "!**.md"
+      - "!book/**"
+      - "!docs/**"
+      - "docs/third-party/**"
+      - "!changelog/**"
   pull_request:
+    paths:
+      - "**"
+      - "!**.md"
+      - "!book/**"
+      - "!docs/**"
+      - "docs/third-party/**"
+      - "!changelog/**"
 
 permissions:
   contents: read

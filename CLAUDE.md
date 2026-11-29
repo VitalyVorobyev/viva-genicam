@@ -256,7 +256,9 @@ mdBook will not tell you when this breaks: a missing include *file* logs
 `[ERROR]` and still exits 0, and a missing *anchor* renders as an empty code
 block with no diagnostic at all. `crates/viva-genicam/tests/book_includes.rs`
 is the real gate and runs under `cargo test --workspace`; `ci.yml`'s lint job
-additionally greps `mdbook build` output for `[ERROR]`.
+additionally greps `mdbook build` output for `[ERROR]`. A change that touches
+only documentation (Markdown, `book/`, `docs/`, `changelog/`) skips `ci.yml`;
+`docs.yml` runs the book build, `book_includes` and `doc_links` for it instead.
 
 ## Development Docs
 

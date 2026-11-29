@@ -32,12 +32,12 @@ release opens with what to read before upgrading.
   packet.** Any datagram that reached the stream socket while it waited
   counted as an answer, so a GVSP packet of an acquisition still running
   could pass a size the path does not carry, and the stream then lost every
-  data packet. Only a datagram of the size asked for answers now ([#PR]).
+  data packet. Only a datagram of the size asked for answers now ([#246]).
 - **`viva-fake-gige` no longer starts an acquisition by itself.** An
   AcquisitionStart that reached the fake while it was finishing the previous
   acquisition made the next AcquisitionStop start a new one, streaming to the
   next host that configured the channel; `FakeGigeCamera` in Python is the
-  same fake ([#PR]).
+  same fake ([#246]).
 
 ### Added
 
@@ -49,12 +49,12 @@ release opens with what to read before upgrading.
   above it — 1 GiB by default (`DEFAULT_MAX_PAYLOAD_SIZE`) — with
   `GenicamError::PayloadTooLarge`, naming the value and the limit, before the
   stream channel is configured, instead of allocating every frame buffer at
-  that size. A camera whose frames really are larger must raise it ([#PR]).
+  that size. A camera whose frames really are larger must raise it ([#246]).
 - **`StreamStats::resend_budget_spent`** counts frames whose resend requests
   stopped at the budget (a quarter of their packets) with packets still
   missing, so a frame lost to the budget can be told from one lost to the
   camera. camctl's stream line (`budget_spent=`), Viva Studio's statistics,
-  the Zenoh `StreamCounters` and Python's `StreamStats` show it ([#PR]).
+  the Zenoh `StreamCounters` and Python's `StreamStats` show it ([#246]).
 
 ### Changed
 
@@ -67,6 +67,7 @@ release opens with what to read before upgrading.
 [#242]: https://github.com/VitalyVorobyev/viva-genicam/pull/242
 [#243]: https://github.com/VitalyVorobyev/viva-genicam/pull/243
 [#245]: https://github.com/VitalyVorobyev/viva-genicam/pull/245
+[#246]: https://github.com/VitalyVorobyev/viva-genicam/pull/246
 
 ## Releases
 

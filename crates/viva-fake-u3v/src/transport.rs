@@ -317,6 +317,15 @@ impl FakeU3vTransport {
         self.lock().registers.set_current_speed(bits);
     }
 
+    /// Refuse every read touching the register at `addr` with
+    /// `INVALID_ADDRESS`, as a device that does not implement it: a FLIR
+    /// Blackfly S refused a read spanning its whole SBRM (backlog UV-09).
+    /// `addr` is a register's own address, such as
+    /// [`SBRM_IIDC2_ADDRESS`](crate::registers::SBRM_IIDC2_ADDRESS).
+    pub fn unmap(&self, addr: u64) {
+        self.lock().registers.unmap(addr);
+    }
+
     /// The device's clock, in ns: what its leaders, chunks and events are
     /// stamped with, and what a timestamp latch reads.
     pub fn device_time(&self) -> u64 {

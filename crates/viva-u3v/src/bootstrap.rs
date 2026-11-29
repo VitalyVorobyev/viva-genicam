@@ -267,6 +267,24 @@ pub mod sbrm {
     pub const CURRENT_SPEED: u64 = 0x0040;
     /// Bytes from the SBRM base to its reserved space.
     pub const LEN: u64 = 0x0044;
+
+    /// Every register in `[0, LEN)`: offset, width in bytes, name. A
+    /// diagnostic read takes them one at a time, so a device that refuses
+    /// one register still shows the rest (backlog UV-09).
+    pub const REGISTERS: &[(u64, usize, &str)] = &[
+        (U3V_VERSION, 4, "U3V version"),
+        (U3VCP_CAPABILITY, 8, "U3VCP capability"),
+        (U3VCP_CONFIGURATION, 8, "U3VCP configuration"),
+        (MAX_CMD_TRANSFER, 4, "max command transfer"),
+        (MAX_ACK_TRANSFER, 4, "max ack transfer"),
+        (NUM_STREAM_CHANNELS, 4, "stream channels"),
+        (SIRM_ADDRESS, 8, "SIRM address"),
+        (SIRM_LENGTH, 4, "SIRM length"),
+        (EIRM_ADDRESS, 8, "EIRM address"),
+        (EIRM_LENGTH, 4, "EIRM length"),
+        (IIDC2_ADDRESS, 8, "IIDC2 address"),
+        (CURRENT_SPEED, 4, "current speed"),
+    ];
 }
 
 /// U3VCP Capability bits, as the Grasshopper3 XML maps them
@@ -444,6 +462,22 @@ pub mod sirm {
     pub const MAX_TRAILER_SIZE: u64 = 0x002C;
     /// Bytes in the SIRM.
     pub const LEN: u64 = 0x0030;
+
+    /// Every register in `[0, LEN)`: offset, width in bytes, name, as
+    /// [`sbrm::REGISTERS`](super::sbrm::REGISTERS).
+    pub const REGISTERS: &[(u64, usize, &str)] = &[
+        (INFO, 4, "SI info"),
+        (CONTROL, 4, "SI control"),
+        (REQUIRED_PAYLOAD_SIZE, 8, "required payload size"),
+        (REQUIRED_LEADER_SIZE, 4, "required leader size"),
+        (REQUIRED_TRAILER_SIZE, 4, "required trailer size"),
+        (MAX_LEADER_SIZE, 4, "max leader size"),
+        (PAYLOAD_TRANSFER_SIZE, 4, "payload transfer size"),
+        (PAYLOAD_TRANSFER_COUNT, 4, "payload transfer count"),
+        (FINAL_TRANSFER1_SIZE, 4, "final transfer 1 size"),
+        (FINAL_TRANSFER2_SIZE, 4, "final transfer 2 size"),
+        (MAX_TRAILER_SIZE, 4, "max trailer size"),
+    ];
     /// Control's StreamEnable bit.
     pub const STREAM_ENABLE: u32 = 1 << 0;
 }
@@ -675,6 +709,22 @@ fn parse_nul_string(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The register tables tile their maps: each register starts where the
+    /// one before it ends, and the last ends at the map's length.
+    #[test]
+    fn the_register_tables_cover_their_maps_without_gaps() {
+        for (registers, len) in [
+            (super::sbrm::REGISTERS, super::sbrm::LEN),
+            (super::sirm::REGISTERS, super::sirm::LEN),
+        ] {
+            let end = registers.iter().fold(0, |next, &(offset, width, name)| {
+                assert_eq!(offset, next, "{name} does not start where the last ended");
+                offset + width as u64
+            });
+            assert_eq!(end, len);
+        }
+    }
+
     use super::*;
 
     #[test]

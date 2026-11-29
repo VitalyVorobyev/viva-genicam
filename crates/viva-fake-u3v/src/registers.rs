@@ -444,6 +444,11 @@ impl RegisterMap {
         self.write_u32(SBRM_CURRENT_SPEED, bits);
     }
 
+    /// Stop mapping the register at `addr`: a read touching it is refused.
+    pub fn unmap(&mut self, addr: u64) {
+        self.regs.remove(&addr);
+    }
+
     pub(crate) fn read_u32(&self, addr: u64) -> u32 {
         u32::from_le_bytes(self.read(addr, 4).try_into().unwrap())
     }

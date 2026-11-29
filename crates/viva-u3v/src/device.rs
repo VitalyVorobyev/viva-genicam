@@ -341,8 +341,13 @@ impl<T: UsbTransfer> U3vDevice<T> {
     }
 
     /// The bootstrap registers as read, decoded and raw, for a diagnostic
-    /// report. One camera has been checked against this (backlog TC-27), so
-    /// the raw SBRM and SIRM bytes are what settles a disagreement. A register the device refuses is listed as such.
+    /// report. Few cameras have been checked against this (backlog TC-27), so
+    /// the raw SBRM and SIRM bytes are what settles a disagreement.
+    ///
+    /// The raw bytes are read one register at a time: a FLIR Blackfly S
+    /// refused a single read of the whole SBRM (UV-09). A register the device
+    /// refuses shows as `??` bytes, and a `… refused` line names it with the
+    /// device's answer.
     pub fn describe(&mut self) -> Vec<(String, String)> {
         let abrm = &self.abrm;
         let sbrm = &self.sbrm;
@@ -385,26 +390,40 @@ impl<T: UsbTransfer> U3vDevice<T> {
         ];
         let sbrm_base = sbrm.base;
         let sirm_base = sbrm.sirm_address;
-        lines.push((
-            "SBRM bytes".to_string(),
-            self.hex(sbrm_base, sbrm::LEN as usize),
-        ));
+        self.push_raw(&mut lines, "SBRM", sbrm_base, sbrm::REGISTERS);
         if sirm_base != 0 {
-            lines.push((
-                "SIRM bytes".to_string(),
-                self.hex(sirm_base, sirm::LEN as usize),
-            ));
+            self.push_raw(&mut lines, "SIRM", sirm_base, sirm::REGISTERS);
         }
         lines
     }
 
-    fn hex(&mut self, addr: u64, len: usize) -> String {
-        match self.control.read_mem(addr, len) {
-            Ok(bytes) => bytes.iter().fold(String::new(), |mut out, b| {
-                let _ = write!(out, "{b:02x}");
-                out
-            }),
-            Err(e) => format!("unreadable: {e}"),
+    /// `<map> bytes`, read register by register from `base`, and, if the
+    /// device refused any, `<map> refused`.
+    fn push_raw(
+        &mut self,
+        lines: &mut Vec<(String, String)>,
+        map: &str,
+        base: u64,
+        registers: &[(u64, usize, &str)],
+    ) {
+        let mut bytes = String::new();
+        let mut refused = Vec::new();
+        for &(offset, width, name) in registers {
+            match self.control.read_mem(base + offset, width) {
+                Ok(data) => {
+                    for b in data {
+                        let _ = write!(bytes, "{b:02x}");
+                    }
+                }
+                Err(e) => {
+                    bytes.push_str(&"??".repeat(width));
+                    refused.push(format!("+{offset:#04x} {name}: {e}"));
+                }
+            }
+        }
+        lines.push((format!("{map} bytes"), bytes));
+        if !refused.is_empty() {
+            lines.push((format!("{map} refused"), refused.join("; ")));
         }
     }
 }

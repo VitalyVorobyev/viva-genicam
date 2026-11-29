@@ -233,7 +233,41 @@ mod tests {
         assert_eq!(value("max command / ack transfer"), "4096 / 4096 bytes");
         // The SBRM's first bytes: U3V 1.0, little-endian.
         assert!(value("SBRM bytes").starts_with("00000100"), "{lines:?}");
+        assert_eq!(value("SBRM bytes").len(), 2 * 0x44);
         assert_eq!(value("SIRM bytes").len(), 2 * 0x30);
+        assert!(
+            lines.iter().all(|(k, _)| !k.ends_with("refused")),
+            "{lines:?}"
+        );
+    }
+
+    /// UV-09: a FLIR Blackfly S BFS-U3-04S2M refused one read of its whole
+    /// SBRM with `INVALID_ADDRESS`, though it answered every register the
+    /// decode reads, and the report showed no raw bytes at all. A register
+    /// the device refuses now costs only its own bytes, and the report says
+    /// which register it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_bootstrap_register_costs_only_its_own_bytes() {
+        let (handle, transport) = open_fake();
+        transport.unmap(viva_fake_u3v::registers::SBRM_IIDC2_ADDRESS);
+        let lines = handle.bootstrap().await;
+        let value = |key: &str| {
+            lines
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("no {key} in {lines:?}"))
+        };
+        let sbrm = value("SBRM bytes");
+        assert_eq!(sbrm.len(), 2 * 0x44, "{sbrm}");
+        // IIDC2 address is the eight bytes at +0x38; current speed follows.
+        assert_eq!(&sbrm[2 * 0x38..2 * 0x40], "?".repeat(16));
+        assert!(sbrm.starts_with("00000100"), "{sbrm}");
+        assert!(!sbrm[2 * 0x40..].contains('?'), "{sbrm}");
+        let refused = value("SBRM refused");
+        assert!(refused.starts_with("+0x38 IIDC2 address: "), "{refused}");
+        assert!(refused.contains("INVALID_ADDRESS"), "{refused}");
+        assert!(!value("SIRM bytes").contains('?'));
     }
 
     /// SVC-02: a U3V feature state is the typed one, not the default's

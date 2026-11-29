@@ -17,6 +17,11 @@ release opens with what to read before upgrading.
   the affected `ZipStreamReader`; url arrives only through zenoh's WebSocket
   link, in `viva-service` and Viva Studio. The release archives, wheels and
   Studio bundles carry the patched versions from the next release ([#241]).
+- **`viva-camctl report --usb` keeps the raw SBRM bytes a camera answers.**
+  The report read the whole SBRM in one request; a FLIR Blackfly S
+  BFS-U3-04S2M refused that with `INVALID_ADDRESS` (#191), so the report showed
+  none of it. The SBRM and SIRM are now read register by register: a refused
+  register shows as `??` and is named on a `… refused` line ([#PR]).
 
 [#241]: https://github.com/VitalyVorobyev/viva-genicam/pull/241
 

@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# Line tables only: panics and backtraces keep their file and line, while
+# full debug info made every target directory, link and cache several times
+# larger for nothing CI reads.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -22,11 +28,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Nothing here compiles: fmt, deny and mdBook need the toolchain, not a
+      # cache of build artifacts.
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@v2
 
       - name: Cargo fmt
         run: cargo fmt --all --check
@@ -100,6 +105,8 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -110,8 +117,10 @@ jobs:
 
       # The flags `publish-docs.yml` builds the published API docs with, so a
       # broken intra-doc link fails the PR rather than the deploy on main (CI-08).
+      # Linux only, as `publish-docs.yml` builds them: the docs do not differ by
+      # runner, and macOS and Windows paid 30-40 s each for the same result.
       - name: Cargo doc
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps
@@ -137,6 +146,8 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache the EMVA header and schema
         uses: actions/cache@v6
@@ -185,6 +196,8 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-hack
         uses: taiki-e/install-action@v2
@@ -215,6 +228,8 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cargo check
         run: cargo check --workspace --locked
@@ -239,6 +254,8 @@ jobs:
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cargo check (default features)
         run: cargo check --locked --target wasm32-unknown-unknown -p viva-genapi-xml -p viva-genapi -p viva-pfnc
@@ -268,6 +285,7 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: fuzz
 
       - name: Install cargo-fuzz

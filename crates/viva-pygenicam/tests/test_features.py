@@ -9,8 +9,8 @@ import viva_genicam as vg
 
 @pytest.fixture()
 def camera(fake_gige):
-    cams = vg.discover(timeout_ms=1500, all=True)
-    cam_info = next(c for c in cams if c.ip.startswith("127."))
+    # Unicast to the fake's own address: a broadcast waits out its window.
+    cam_info = fake_gige.device_info()
     return vg.connect_gige(cam_info)
 
 

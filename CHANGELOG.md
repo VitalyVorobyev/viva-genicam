@@ -23,8 +23,16 @@ release opens with what to read before upgrading.
   none of it. The SBRM and SIRM are now read register by register: a refused
   register shows as `??` and is named on a `… refused` line ([#242]).
 
+### Changed
+
+- **`FakeGigeCamera.device_info()` returns as soon as the fake answers.** It
+  asks the fake at its own address instead of broadcasting, which always
+  waited out the whole `timeout_ms` (1.5 s by default). The signature and
+  the result are unchanged ([#243]).
+
 [#241]: https://github.com/VitalyVorobyev/viva-genicam/pull/241
 [#242]: https://github.com/VitalyVorobyev/viva-genicam/pull/242
+[#243]: https://github.com/VitalyVorobyev/viva-genicam/pull/243
 
 ## Releases
 

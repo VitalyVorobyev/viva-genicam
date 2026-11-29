@@ -27,14 +27,14 @@ release opens with what to read before upgrading.
   device lock behind the keepalive's retries and then retried as long again;
   on the fake camera a pulled cable took 9.3 s to show while streaming. It
   now takes the keepalive's verdict, and probes on its own only while the
-  device is free ([#PR]).
+  device is free ([#245]).
 
 ### Added
 
 - **`GigeRegisterIo::keepalive_unanswered` and `try_lock_device`.** The first
   counts the keepalive probes in a row a camera left unanswered, so an
   application can tell the camera is gone without sending a probe of its own;
-  the second takes the device lock only if it is free ([#PR]).
+  the second takes the device lock only if it is free ([#245]).
 
 ### Changed
 
@@ -46,6 +46,7 @@ release opens with what to read before upgrading.
 [#241]: https://github.com/VitalyVorobyev/viva-genicam/pull/241
 [#242]: https://github.com/VitalyVorobyev/viva-genicam/pull/242
 [#243]: https://github.com/VitalyVorobyev/viva-genicam/pull/243
+[#245]: https://github.com/VitalyVorobyev/viva-genicam/pull/245
 
 ## Releases
 

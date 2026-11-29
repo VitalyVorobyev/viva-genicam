@@ -125,8 +125,8 @@ pub use standard::{ResolvedFeature, Roi, StandardFeature};
 #[cfg(fuzzing)]
 pub use stream::fuzz_assemble;
 pub use stream::{
-    FrameStream, GenericStreamBlock, ResendPolicy, Stream, StreamBlock, StreamBuilder, StreamDest,
-    StreamOptions, StreamStats, StreamStatsAccumulator,
+    DEFAULT_MAX_PAYLOAD_SIZE, FrameStream, GenericStreamBlock, ResendPolicy, Stream, StreamBlock,
+    StreamBuilder, StreamDest, StreamOptions, StreamStats, StreamStatsAccumulator,
 };
 #[cfg(feature = "u3v")]
 #[cfg_attr(docsrs, doc(cfg(feature = "u3v")))]

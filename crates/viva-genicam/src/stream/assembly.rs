@@ -535,6 +535,7 @@ impl Assembler {
                 self.stats.record_resend_requested(done.newly_requested);
             }
             if done.budget_spent {
+                self.stats.record_resend_budget_spent();
                 debug!(
                     block_id = block.block_id,
                     packets,
@@ -1571,6 +1572,52 @@ mod tests {
         assert_eq!(out[0].status, FrameStatus::Complete);
         let snap = stats.snapshot();
         assert_eq!((snap.resend_requested, snap.resend_recovered), (1, 1));
+    }
+
+    /// A block whose missing packets exceed its budget is counted once in
+    /// `resend_budget_spent` (SR-32): when the budget runs out, not on every
+    /// later tick, and not again when the block closes.
+    #[test]
+    fn a_spent_resend_budget_is_counted_once_per_block() {
+        let (mut asm, stats) = resend_assembler();
+        // 4096 bytes at a 540-byte stride: 8 data packets, 10 with leader and
+        // trailer, so the budget is ceil(10 × 0.25) = 3 packets.
+        let datagrams = block_datagrams(&spec(5, 64, 64), &image(4096, 35));
+        assert_eq!(datagrams.len(), 10);
+        let t0 = Instant::now();
+        let rest: Vec<Datagram> = datagrams
+            .iter()
+            .filter(|d| !(2..=5).contains(&d.packet_id))
+            .cloned()
+            .collect();
+        feed(&mut asm, &rest, t0);
+        assert!(
+            due(&mut asm, t0 + 2 * MS).is_empty(),
+            "4 > 3: nothing asked"
+        );
+        assert_eq!(stats.snapshot().resend_budget_spent, 1);
+        for tick in 3..60 {
+            assert!(due(&mut asm, t0 + tick * MS).is_empty());
+        }
+        let out = poll(&mut asm, t0 + Duration::from_secs(1));
+        assert_eq!(
+            out[0].status,
+            FrameStatus::Incomplete { missing_packets: 4 }
+        );
+        let snap = stats.snapshot();
+        assert_eq!((snap.resend_budget_spent, snap.resend_requested), (1, 0));
+
+        // A block within its budget spends nothing.
+        let datagrams = block_datagrams(&spec(6, 64, 64), &image(4096, 36));
+        let rest: Vec<Datagram> = datagrams
+            .iter()
+            .filter(|d| d.packet_id != 2)
+            .cloned()
+            .collect();
+        let t1 = t0 + Duration::from_secs(2);
+        feed(&mut asm, &rest, t1);
+        assert_eq!(due(&mut asm, t1 + 2 * MS).len(), 1);
+        assert_eq!(stats.snapshot().resend_budget_spent, 1);
     }
 
     /// A packet the camera sends again may carry status `0x0100`

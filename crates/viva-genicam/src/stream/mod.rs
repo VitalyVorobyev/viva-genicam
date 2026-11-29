@@ -45,9 +45,9 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use tokio::net::UdpSocket;
-// Used by the packet-size probe, which runs on the tokio socket before the
-// receive thread takes it over.
-use tokio::time::timeout;
+// The packet-size probe runs on the tokio socket before the receive thread
+// takes it over.
+use tokio::time::timeout_at;
 use tracing::{debug, info, warn};
 use viva_pfnc::PixelFormat;
 
@@ -65,6 +65,19 @@ use viva_gige::{DEFAULT_RCVBUF_BYTES, Iface, McOptions};
 use viva_gige::{GigeDevice, StreamParams};
 
 pub use viva_gige::StreamDest;
+
+/// The largest `PayloadSize` a stream accepts from a camera unless
+/// [`StreamOptions::max_payload_size`] says otherwise: 1 GiB.
+///
+/// `PayloadSize` sizes every frame buffer, up to three of them assembling at
+/// once, so a camera that reports a wrong, huge value would make the host
+/// allocate it (backlog SR-30). The bound is four times the 256 MiB a frame
+/// sized from a leader's geometry may reach, which leaves room for real large
+/// frames — a 151-megapixel sensor at 16 bits a pixel is about 302 MB, at
+/// three 8-bit channels about 453 MB — and refuses most of the 4 GiB a 32-bit
+/// register can claim. A line-scan camera configured for taller frames, or
+/// any camera whose frames exceed it, raises it.
+pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1 << 30;
 
 /// The semantic payload carried by one complete GVSP block.
 #[derive(Debug, Clone)]
@@ -348,6 +361,9 @@ async fn configure_packet_size(
 /// no negotiation can rescue.
 const PROBE_FLOOR: u32 = 1500;
 
+/// The IPv4 and UDP headers a `GevSCPSPacketSize` counts.
+const IPV4_UDP_HEADERS: usize = 20 + 8;
+
 /// How long to wait for a test packet before calling the size unusable.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -495,12 +511,31 @@ async fn test_packet_arrives(
         .await
         .map_err(gige("request a test packet"))?;
 
+    Ok(test_packet_received(socket, size, PROBE_TIMEOUT).await)
+}
+
+/// Whether the test packet of `size` arrives on `socket` within `wait`.
+///
+/// The answer is the datagram whose UDP payload is `size` less the IPv4 and
+/// UDP headers; anything else is discarded and the wait goes on. A GVSP
+/// packet of an acquisition still running when the stream is set up is not a
+/// test packet, and taken for one it passed a size the path does not carry
+/// (SR-33). aravis discards late packets by the same length test
+/// (`test_packet_check`) — corroboration only.
+async fn test_packet_received(socket: &UdpSocket, size: u32, wait: Duration) -> bool {
+    let expected = (size as usize).saturating_sub(IPV4_UDP_HEADERS);
     let mut buf = vec![0u8; size as usize + 64];
-    match timeout(PROBE_TIMEOUT, socket.recv_from(&mut buf)).await {
-        Ok(Ok(_)) => Ok(true),
-        // A receive error here is the socket's problem, not the path's; treat
-        // it as "no answer" rather than failing the whole stream.
-        Ok(Err(_)) | Err(_) => Ok(false),
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match timeout_at(deadline, socket.recv_from(&mut buf)).await {
+            Ok(Ok((len, _))) if len == expected => return true,
+            Ok(Ok((len, from))) => {
+                debug!(len, %from, expected, "a datagram that is not the test packet; still waiting");
+            }
+            // A receive error here is the socket's problem, not the path's;
+            // treat it as "no answer" rather than failing the whole stream.
+            Ok(Err(_)) | Err(_) => return false,
+        }
     }
 }
 
@@ -994,6 +1029,7 @@ pub struct StreamOptions {
     resend: ResendPolicy,
     monitor: bool,
     payload_size: Option<usize>,
+    max_payload_size: Option<usize>,
 }
 
 impl StreamOptions {
@@ -1083,6 +1119,21 @@ impl StreamOptions {
         self.payload_size = Some(bytes).filter(|&b| b > 0);
         self
     }
+
+    /// Refuse to open the stream when `PayloadSize` — the camera's, or
+    /// [`payload_size`](Self::payload_size) — exceeds `bytes`
+    /// (default [`DEFAULT_MAX_PAYLOAD_SIZE`]), with
+    /// [`GenicamError::PayloadTooLarge`], before the stream channel is
+    /// configured.
+    pub fn max_payload_size(mut self, bytes: usize) -> Self {
+        self.max_payload_size = Some(bytes);
+        self
+    }
+
+    /// The `PayloadSize` bound in force.
+    fn payload_limit(&self) -> usize {
+        self.max_payload_size.unwrap_or(DEFAULT_MAX_PAYLOAD_SIZE)
+    }
 }
 
 impl crate::Camera<crate::GigeRegisterIo> {
@@ -1092,7 +1143,9 @@ impl crate::Camera<crate::GigeRegisterIo> {
     /// [`GigeRegisterIo::open_stream`](crate::GigeRegisterIo::open_stream)
     /// describes it, with the camera's `PayloadSize` and time sync. A camera
     /// without a readable `PayloadSize` still streams: buffers are then sized
-    /// from each leader.
+    /// from each leader. One that declares more than
+    /// [`StreamOptions::max_payload_size`] is refused with
+    /// [`GenicamError::PayloadTooLarge`] before the stream channel is configured.
     ///
     /// [`StreamOptions::monitor`] instead watches a multicast stream another
     /// application configured, claiming and writing nothing; it is the only
@@ -1117,6 +1170,7 @@ impl crate::Camera<crate::GigeRegisterIo> {
     fn watch_stream(&mut self, options: StreamOptions) -> Result<FrameStream, GenicamError> {
         const CHANNEL: u32 = 0;
         let payload_size = read_payload_size(self);
+        check_payload_size(payload_size, options.payload_limit())?;
         let time_sync = self.time_sync().clone();
         let transport = self.transport();
         let mut guard = transport.lock_device()?;
@@ -1185,7 +1239,8 @@ impl crate::GigeRegisterIo {
     /// written, binds the socket, points the stream channel at it — or at a
     /// multicast group — negotiates the packet size, reads whether the camera
     /// supports resend, and starts the receive engine. Without
-    /// [`StreamOptions::payload_size`] each frame is sized from its leader.
+    /// [`StreamOptions::payload_size`] each frame is sized from its leader;
+    /// one above [`StreamOptions::max_payload_size`] is refused first.
     /// [`StreamOptions::monitor`] needs the camera's node map; here it is
     /// refused.
     // The device lock is held for the whole setup, outside the future that
@@ -1196,6 +1251,7 @@ impl crate::GigeRegisterIo {
             return Err(GenicamError::NotInControl(crate::ControlState::Monitor));
         }
         let payload_size = options.payload_size;
+        check_payload_size(payload_size, options.payload_limit())?;
         let mut guard = self.lock_device()?;
         let device: &mut GigeDevice = &mut guard;
         let stream = self.block_on(async move {
@@ -1242,6 +1298,18 @@ impl crate::GigeRegisterIo {
         })??;
         drop(guard);
         Ok(FrameStream::start_with(stream, None, payload_size))
+    }
+}
+
+/// Refuse a `PayloadSize` above `limit` before any buffer is sized from it
+/// (SR-30).
+fn check_payload_size(payload_size: Option<usize>, limit: usize) -> Result<(), GenicamError> {
+    match payload_size {
+        Some(size) if size > limit => Err(GenicamError::PayloadTooLarge {
+            size: size as u64,
+            limit: limit as u64,
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -1741,6 +1809,39 @@ impl Drop for FrameStream {
 mod tests {
     use super::*;
     use assembly::LeaderInfo;
+
+    /// SR-33: only a datagram of the test packet's size answers the probe.
+    /// A GVSP leader of an acquisition still running — 44 bytes — once made
+    /// a 16 384-byte probe succeed on a path that carries 9 244, and the
+    /// stream that followed lost every data packet.
+    #[tokio::test]
+    async fn only_a_datagram_of_the_requested_size_answers_a_test_packet() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let to = receiver.local_addr().expect("address");
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let wait = Duration::from_millis(100);
+        let size = 4000;
+
+        sender.send_to(&[0u8; 44], to).await.expect("send a leader");
+        assert!(
+            !test_packet_received(&receiver, size, wait).await,
+            "a 44-byte datagram answered a {size}-byte test packet"
+        );
+
+        sender.send_to(&[0u8; 44], to).await.expect("send a leader");
+        sender
+            .send_to(&vec![0u8; size as usize - 28], to)
+            .await
+            .expect("send the test packet");
+        assert!(
+            test_packet_received(&receiver, size, wait).await,
+            "the test packet behind it was not seen"
+        );
+    }
 
     /// SR-08: a stream that joined a multicast group leaves it when it drops,
     /// rather than leaving the membership to the socket's close — which

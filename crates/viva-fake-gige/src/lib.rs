@@ -493,7 +493,8 @@ impl FakeCameraBuilder {
         let regs = Arc::new(Mutex::new(register_map));
 
         let acq_start = Arc::new(Notify::new());
-        let acq_stop_flag = Arc::new(AtomicBool::new(false));
+        // Stopped until AcquisitionStart.
+        let acq_stop_flag = Arc::new(AtomicBool::new(true));
         let counters = Arc::new(CommandCounters::default());
         let discoveries = Arc::new(std::sync::Mutex::new(Vec::new()));
         let expiries = Arc::new(AtomicU64::new(0));

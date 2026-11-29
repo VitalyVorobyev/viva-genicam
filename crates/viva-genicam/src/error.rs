@@ -125,6 +125,19 @@ pub enum GenicamError {
         /// The smallest accepted.
         min: u32,
     },
+    /// The camera declares a `PayloadSize` above the bound the stream
+    /// accepts ([`StreamOptions::max_payload_size`](crate::StreamOptions::max_payload_size)),
+    /// so its frame buffers are not allocated.
+    #[error(
+        "the camera's PayloadSize of {size} bytes exceeds the {limit}-byte limit; if its \
+         frames really are that large, raise StreamOptions::max_payload_size"
+    )]
+    PayloadTooLarge {
+        /// `PayloadSize`, as the camera declares it.
+        size: u64,
+        /// The largest accepted.
+        limit: u64,
+    },
     /// A GVSP packet size above the largest an IPv4 datagram carries.
     #[error("GVSP packet size {size} exceeds the {max}-byte maximum an IPv4 datagram carries")]
     PacketTooLarge {

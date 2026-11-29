@@ -10,13 +10,8 @@ import viva_genicam as vg
 
 @pytest.fixture()
 def camera(fake_gige, loopback_iface):
-    # Broadcast, which always waits out its 1.5 s window, unlike the unicast
-    # `fake_gige.device_info()` the other fixtures use. Without that pause,
-    # `test_auto_packet_size` gets no frame when it follows the tests before
-    # it (backlog SR-33); 0.2 s is enough. Keep the pause until that is fixed.
-    cams = vg.discover(timeout_ms=1500, all=True)
-    cam_info = next(c for c in cams if c.ip.startswith("127."))
-    return vg.connect_gige(cam_info, iface=loopback_iface)
+    # Unicast to the fake's own address: a broadcast waits out its window.
+    return vg.connect_gige(fake_gige.device_info(), iface=loopback_iface)
 
 
 def test_single_frame(camera):

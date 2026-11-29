@@ -327,7 +327,7 @@ saves and restores it on its camera; the client reads and writes the file.
 - **Payload (JSON):**
   ```json
   { "active": true, "fps": null, "stats": null }
-  { "active": true, "fps": 241.0, "stats": { "frames_complete": 2410, "frames_incomplete": 0, "frames_missed": 3, "frames_backpressure": 0, "frames_unsupported": 0, "packets_received": 1205000, "packets_missing": 0, "packets_duplicate": 0, "packets_ignored": 0, "resend_requested": 0, "resend_recovered": 0, "resend_unavailable": 0, "transfer_errors": 0, "bytes": 740352000, "avg_mbps": 592.3, "avg_latency_ms": null, "elapsed_ms": 10004 } }
+  { "active": true, "fps": 241.0, "stats": { "frames_complete": 2410, "frames_incomplete": 0, "frames_missed": 3, "frames_backpressure": 0, "frames_unsupported": 0, "packets_received": 1205000, "packets_missing": 0, "packets_duplicate": 0, "packets_ignored": 0, "resend_requested": 0, "resend_recovered": 0, "resend_unavailable": 0, "resend_budget_spent": 0, "transfer_errors": 0, "bytes": 740352000, "avg_mbps": 592.3, "avg_latency_ms": null, "elapsed_ms": 10004 } }
   { "active": false, "fps": null, "stats": { "frames_complete": 4820, "...": "..." } }
   { "active": false, "fps": null, "stats": null }
   ```

@@ -27,10 +27,14 @@ function value(group: string, label: string): HTMLElement {
 
 describe("StatisticsSection", () => {
   it("shows GigE Vision's packets and resends", () => {
-    render(section(counters({ frames_complete: 2410, packets_received: 1_234_567, resend_requested: 5 })));
+    render(
+      section(counters({ frames_complete: 2410, packets_received: 1_234_567, resend_requested: 5, resend_budget_spent: 2 })),
+    );
     expect(value("Frames", "Received").textContent).toBe("2,410");
     expect(value("Packets", "Received").textContent).toBe("1,234,567");
     expect(value("Resend", "Requested").textContent).toBe("5");
+    expect(value("Resend", "Budget spent").textContent).toBe("2");
+    expect(value("Resend", "Budget spent").className).toContain("iv-stat--warn");
     expect(screen.queryByRole("group", { name: "USB" })).toBeNull();
   });
 

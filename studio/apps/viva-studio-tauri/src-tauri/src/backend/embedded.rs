@@ -2772,17 +2772,42 @@ mod lifecycle_tests {
     use crate::state::events::Recorder;
     use viva_fake_gige::{GvcpCommand, REG_ACQ_START};
 
+    /// Wait up to 10 s for a state `predicate` accepts. A timeout names the
+    /// last state seen, so a failure on CI says which transition never came.
     async fn wait_state(backend: &EmbeddedBackend, predicate: impl Fn(&ConnectionState) -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let mut last = None;
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if predicate(&backend.connection.get().await) {
+                let state = backend.connection.get().await;
+                if predicate(&state) {
                     return;
                 }
+                last = Some(state);
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .expect("expected connection transition");
+        .await;
+        if waited.is_err() {
+            panic!("expected connection transition within 10 s; last state: {last:?}");
+        }
+    }
+
+    /// Wait up to 10 s until `count` `event`s were sent. `publish_model`
+    /// sends `device-reconnected` after it publishes `Connected`, so a test
+    /// that has seen the state may not have the event yet.
+    async fn wait_events(recorder: &Recorder, event: &str, count: usize) {
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            while recorder.of(event).len() < count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if waited.is_err() {
+            panic!(
+                "expected {count} `{event}` within 10 s, got {}",
+                recorder.of(event).len()
+            );
+        }
     }
 
     #[test]
@@ -3227,6 +3252,7 @@ mod lifecycle_tests {
                     .value,
                 serde_json::json!(0)
             );
+            wait_events(&recorder, "device-reconnected", 1).await;
             assert_eq!(recorder.of("device-reconnected").len(), 1);
             let stream = backend
                 .start_acquisition(Default::default())

@@ -21,9 +21,10 @@ release opens with what to read before upgrading.
   The report read the whole SBRM in one request; a FLIR Blackfly S
   BFS-U3-04S2M refused that with `INVALID_ADDRESS` (#191), so the report showed
   none of it. The SBRM and SIRM are now read register by register: a refused
-  register shows as `??` and is named on a `… refused` line ([#PR]).
+  register shows as `??` and is named on a `… refused` line ([#242]).
 
 [#241]: https://github.com/VitalyVorobyev/viva-genicam/pull/241
+[#242]: https://github.com/VitalyVorobyev/viva-genicam/pull/242
 
 ## Releases
 

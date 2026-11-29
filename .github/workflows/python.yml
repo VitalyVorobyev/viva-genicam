@@ -31,6 +31,8 @@ on:
       - 'scripts/dependency-notices.py'
       - 'scripts/check-distribution.py'
       - 'docs/third-party/**'
+      # `test_book_snippets.py` runs the book's Python snippets.
+      - 'book/src/python/**'
   workflow_dispatch:
 
 permissions:

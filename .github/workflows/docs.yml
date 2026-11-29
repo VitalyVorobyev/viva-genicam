@@ -1,0 +1,66 @@
+name: Docs
+
+# What a documentation-only change can break, which `ci.yml` no longer runs for
+# one: the book's build (mdBook exits 0 on a missing include, so its log is the
+# gate), its `{{#include}}` anchors (`book_includes`), and every relative link
+# in the repository's Markdown (`doc_links`). Code changes run the same checks
+# in `ci.yml`.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "**.md"
+      - "book/**"
+      - "docs/**"
+      - "changelog/**"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "**.md"
+      - "book/**"
+      - "docs/**"
+      - "changelog/**"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install mdBook
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook
+
+      - name: Build the book
+        run: |
+          mdbook build book 2>&1 | tee mdbook.log
+          if grep -q '\[ERROR\]' mdbook.log; then
+            echo "::error::mdbook reported errors while building the book"
+            exit 1
+          fi
+
+      - name: Book includes and relative links
+        if: ${{ !cancelled() }}
+        run: cargo test -p viva-genicam --test book_includes --test doc_links

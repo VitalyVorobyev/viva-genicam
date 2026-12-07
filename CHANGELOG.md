@@ -10,6 +10,16 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A 0.13 client reads a 0.12 service's acquisition status again.**
+  `StreamCounters` reads a missing `resend_budget_spent` as 0, so Viva Studio
+  0.13, or any client on `viva-zenoh-api` 0.13, no longer fails on the status
+  a 0.12 service sends while it streams. Between 0.13 peers the wire is
+  unchanged ([#249]).
+
+[#249]: https://github.com/VitalyVorobyev/viva-genicam/pull/249
+
 ## Releases
 
 | Series | Releases | File |

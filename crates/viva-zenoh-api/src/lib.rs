@@ -35,9 +35,17 @@ pub use frame_metadata::{
 
 /// Current GenICam Zenoh API version.
 ///
-/// Increment this constant when making breaking changes to the Zenoh wire
-/// protocol.  The service publishes this value; clients check it on discovery
-/// and emit warnings when versions differ.
+/// The service publishes this value; clients check it on discovery and emit
+/// warnings when versions differ.
+///
+/// ## Compatibility policy
+/// - A field added to an existing payload carries a serde default — a
+///   container-level `#[serde(default)]` on a struct that derives `Default`,
+///   or a field-level one — so a newer client reads an older service's
+///   payload. Such an addition does **not** bump the version.
+/// - The version bumps for a change an older peer cannot read: a field
+///   removed or renamed, a type or meaning changed, or a new binary header
+///   layout.
 ///
 /// ## Version history
 /// - `1` — initial `NodeValueUpdate` contract with optional `min`/`max`/`inc`.
@@ -813,8 +821,12 @@ impl AcquisitionStatus {
 /// Every block the camera sends is counted once, when its fate is decided:
 /// complete, incomplete, missed, dropped to backpressure or unsupported. A
 /// frame still waiting in the delivery queue is in none of them yet.
+///
+/// A counter missing from the payload reads as 0, so a client reads the
+/// counters of a service older than itself (see [`API_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
 #[non_exhaustive]
 pub struct StreamCounters {
     /// Frames handed to the application with every packet present.
@@ -1538,6 +1550,65 @@ mod tests {
         assert_eq!(wire.bytes, 12_345);
         assert_eq!(wire.avg_mbps, 98.5);
         assert_eq!(wire.avg_latency_ms, Some(0.5));
+    }
+
+    /// `StreamCounters` as a 0.12 service sends it: every field but
+    /// `resend_budget_spent`, which 0.13 added.
+    fn stream_counters_0_12() -> serde_json::Value {
+        serde_json::json!({
+            "frames_complete": 10,
+            "frames_incomplete": 1,
+            "frames_missed": 2,
+            "frames_backpressure": 3,
+            "frames_unsupported": 4,
+            "packets_received": 500,
+            "packets_missing": 5,
+            "packets_duplicate": 6,
+            "packets_ignored": 21,
+            "resend_requested": 7,
+            "resend_recovered": 8,
+            "resend_unavailable": 9,
+            "transfer_errors": 11,
+            "bytes": 12345,
+            "avg_mbps": 98.5,
+            "avg_latency_ms": 0.5,
+            "elapsed_ms": 2500
+        })
+    }
+
+    /// A 0.13 client reads a 0.12 service's counters, the missing field 0
+    /// (#248).
+    #[test]
+    fn stream_counters_from_a_0_12_service_deserialize() {
+        let wire: StreamCounters = serde_json::from_value(stream_counters_0_12()).unwrap();
+        assert_eq!(wire.resend_budget_spent, 0);
+        assert_eq!(
+            (
+                wire.frames_complete,
+                wire.resend_unavailable,
+                wire.transfer_errors
+            ),
+            (10, 9, 11)
+        );
+        assert_eq!(wire.packets_ignored, 21);
+        assert_eq!(wire.bytes, 12_345);
+        assert_eq!(wire.avg_latency_ms, Some(0.5));
+        assert_eq!(wire.elapsed_ms, 2_500);
+    }
+
+    /// The message that failed in #248: a 0.12 service's status while
+    /// streaming.
+    #[test]
+    fn acquisition_status_from_a_0_12_service_deserializes() {
+        let status: AcquisitionStatus = serde_json::from_value(serde_json::json!({
+            "active": true,
+            "fps": 30.0,
+            "stats": stream_counters_0_12(),
+        }))
+        .unwrap();
+        let stats = status.stats.expect("stats");
+        assert_eq!(stats.resend_budget_spent, 0);
+        assert_eq!(stats.frames_complete, 10);
     }
 
     #[test]

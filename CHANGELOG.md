@@ -10,21 +10,11 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
-### Fixed
-
-- **A 0.13 client reads a 0.12 service's acquisition status again.**
-  `StreamCounters` reads a missing `resend_budget_spent` as 0, so Viva Studio
-  0.13, or any client on `viva-zenoh-api` 0.13, no longer fails on the status
-  a 0.12 service sends while it streams. Between 0.13 peers the wire is
-  unchanged ([#249]).
-
-[#249]: https://github.com/VitalyVorobyev/viva-genicam/pull/249
-
 ## Releases
 
 | Series | Releases | File |
 |--------|----------|------|
-| 0.13 | 0.13.0 (2026-12-04) | [changelog/0.13.md](changelog/0.13.md) |
+| 0.13 | 0.13.1 (2026-12-07), 0.13.0 (2026-12-04) | [changelog/0.13.md](changelog/0.13.md) |
 | 0.12 | 0.12.0 (2026-11-14) | [changelog/0.12.md](changelog/0.12.md) |
 | 0.11 | 0.11.0 (2026-10-30) | [changelog/0.11.md](changelog/0.11.md) |
 | 0.10 | 0.10.0 (2026-10-17) | [changelog/0.10.md](changelog/0.10.md) |
@@ -38,4 +28,4 @@ release opens with what to read before upgrading.
 | 0.2 | 0.2.8 (2026-07-28), 0.2.7 (2026-07-28), 0.2.6 (2026-07-25), 0.2.5 (2026-04-15), 0.2.4 (2026-04-13), 0.2.3 (2026-04-12), 0.2.2 (2026-04-12), 0.2.1 (2026-04-12), 0.2.0 (2026-04-11) | [changelog/0.2.md](changelog/0.2.md) |
 | 0.1 | 0.1.0 (2026-04-10) | [changelog/0.1.md](changelog/0.1.md) |
 
-[Unreleased]: https://github.com/VitalyVorobyev/viva-genicam/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/VitalyVorobyev/viva-genicam/compare/v0.13.1...HEAD

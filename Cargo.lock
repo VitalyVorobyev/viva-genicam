@@ -3434,7 +3434,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viva-camctl"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3458,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "viva-fake-gige"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bytes",
  "clap",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "viva-fake-u3v"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bytes",
  "viva-gencp",
@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "viva-genapi"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bytes",
  "quick-xml",
@@ -3494,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "viva-genapi-xml"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "flate2",
  "quick-xml",
@@ -3507,7 +3507,7 @@ dependencies = [
 
 [[package]]
 name = "viva-gencp"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -3516,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "viva-genicam"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3543,7 +3543,7 @@ dependencies = [
 
 [[package]]
 name = "viva-gentl"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bytes",
  "if-addrs",
@@ -3559,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "viva-gige"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bytes",
  "fastrand",
@@ -3576,14 +3576,14 @@ dependencies = [
 
 [[package]]
 name = "viva-pfnc"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "viva-service"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "viva-service-u3v"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -3617,11 +3617,11 @@ dependencies = [
 
 [[package]]
 name = "viva-sfnc"
-version = "0.13.0"
+version = "0.13.1"
 
 [[package]]
 name = "viva-u3v"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bytes",
  "nusb",
@@ -3633,7 +3633,7 @@ dependencies = [
 
 [[package]]
 name = "viva-zenoh-api"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "serde",
  "serde_json",

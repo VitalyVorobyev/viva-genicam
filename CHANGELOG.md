@@ -16,7 +16,9 @@ release opens with what to read before upgrading.
   Rust `DeviceInfo` already carried them from the camera's discovery answer;
   Python now has them too, so a program can find a camera by its serial number
   without opening it. `FakeGigeCamera` has the values it reports as `SERIAL`,
-  `USER_NAME` and `VERSION` ([#PR]).
+  `USER_NAME` and `VERSION` ([#257]).
+
+[#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257
 
 ## Releases
 

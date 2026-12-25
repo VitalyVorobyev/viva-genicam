@@ -153,6 +153,16 @@ Packet size has three settings. Omit both arguments and the camera's current
 NIC's MTU; `packet_size=N` writes `N` as a ceiling. Pass at most one of the
 two. In every case a test-packet probe may lower the size if the network path
 drops it — see [Streaming → Packet size and MTU](../tutorials/streaming.md#41-packet-size-and-mtu).
+`probe=False` skips the probe and asks the camera for no test packet. Use it
+only for a size your network is known to carry: on a narrower path no frame
+completes. The stream's `packet_size` is the size it got, after any clamp by
+the camera and any probe:
+
+<!-- pytest: camera -->
+```python
+with cam.stream() as frames:
+    print(frames.packet_size)  # the size this stream receives, in bytes
+```
 
 `iface=` takes the host NIC's IPv4 address or its OS name, the same two spellings `viva-camctl --iface` and `viva-service --iface` accept — so the address you read off `discover()` is a legal value here.
 

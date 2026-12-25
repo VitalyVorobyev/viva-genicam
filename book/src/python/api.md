@@ -173,6 +173,7 @@ class Camera:
         resend: bool = True,
         deliver_incomplete: bool = False,
         monitor: bool = False,
+        probe: bool = True,
     ) -> FrameStream: ...
 
 class ControlState(str, Enum):
@@ -248,6 +249,7 @@ class FrameStream:
     def next_frame(self, timeout_ms: Optional[int] = None) -> Optional[Frame]: ...
     def next_block(self, timeout_ms: Optional[int] = None) -> Frame | EvsBlock | None: ...
     def stats(self) -> StreamStats: ...             # GigE
+    packet_size: Optional[int]                      # GigE: the size it got, after any probe
     def close(self) -> None: ...
 ```
 
@@ -356,6 +358,7 @@ class FakeGigeCamera:
         packet_resend: bool = True,
         drop_packets: Optional[Sequence[tuple[int, int]]] = None,  # (block, packet)
         delay_ack: Optional[Mapping[int, float]] = None,           # address -> seconds
+        max_on_wire: Optional[int] = None,     # drop stream packets above this size
     ) -> None: ...
     def start(self) -> None: ...
     def stop(self) -> None: ...

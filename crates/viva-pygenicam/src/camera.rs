@@ -951,7 +951,7 @@ impl PyCamera {
 
     // ── streaming ───────────────────────────────────────────────────────
 
-    #[pyo3(signature = (iface=None, packet_size=None, auto_packet_size=false, multicast=None, destination_port=None, packet_delay_ns=None, resend=true, deliver_incomplete=false, monitor=false))]
+    #[pyo3(signature = (iface=None, packet_size=None, auto_packet_size=false, multicast=None, destination_port=None, packet_delay_ns=None, resend=true, deliver_incomplete=false, monitor=false, probe=true))]
     #[allow(clippy::too_many_arguments)]
     fn open_stream(
         &self,
@@ -965,6 +965,7 @@ impl PyCamera {
         resend: bool,
         deliver_incomplete: bool,
         monitor: bool,
+        probe: bool,
     ) -> PyResult<PyFrameStream> {
         match &self.inner {
             CameraInner::Gige { camera, .. } => {
@@ -986,6 +987,7 @@ impl PyCamera {
                         resend,
                         deliver_incomplete,
                         monitor,
+                        probe,
                     },
                 )
             }

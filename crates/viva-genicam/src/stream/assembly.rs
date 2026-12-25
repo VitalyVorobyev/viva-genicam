@@ -12,7 +12,8 @@
 //!   completes while an older one still waits is held until that one closes.
 //! - **Completion** needs the leader, the trailer and every data packet the
 //!   trailer accounts for, in any order. A trailer that arrives early only
-//!   records how many packets there are.
+//!   records how many packets there are; a data packet that carries no data
+//!   is not an arrival, except right after the last of the data.
 //! - **Inactivity timeout.** A block closes incomplete when nothing has arrived
 //!   for it for the block timeout (default [`DEFAULT_BLOCK_TIMEOUT`]), counted
 //!   from its **last** packet — a slow transfer with small gaps completes.
@@ -40,7 +41,8 @@ use tracing::{debug, warn};
 use viva_gige::GigeStatus;
 use viva_gige::{
     GVSP_EXTENDED_HEADER_SIZE, GVSP_HEADER_SIZE, GvspContent, GvspHeader, GvspLeader, GvspTrailer,
-    PacketBitmap, is_chunk_data_payload, is_image_payload, parse_header, parse_packet_ref,
+    PacketBitmap, has_extended_chunks, is_chunk_data_payload, is_image_payload, parse_header,
+    parse_packet_ref,
 };
 
 use crate::frame::FrameStatus;
@@ -204,6 +206,9 @@ struct BlockInFlight {
     /// The size the buffer was given before any packet arrived: `PayloadSize`
     /// or the leader's geometry, whichever is larger; 0 when neither is known.
     planned: usize,
+    /// How many bytes the block carries, by its leader's geometry for a plain
+    /// image, else by `PayloadSize`; 0 when neither is known.
+    announced: usize,
     /// End of the furthest byte written.
     extent: usize,
     /// Data packets received, indexed by packet id − 1.
@@ -665,6 +670,7 @@ impl Assembler {
             unsupported: false,
             trailer: None,
             planned: buffer.len(),
+            announced: self.config.payload_size.unwrap_or(0),
             buffer,
             extent: 0,
             bitmap,
@@ -720,7 +726,12 @@ impl Assembler {
         });
         // `PayloadSize` normally covers the geometry; a stale one read before
         // a ROI or format change does not, and the leader wins.
-        let estimate = geometry_size(&image).min(ESTIMATE_CAP);
+        let size = geometry_size(&image);
+        // Chunks come on top of the geometry, and only `PayloadSize` counts them.
+        if !has_extended_chunks(leader.payload_type) {
+            block.announced = size;
+        }
+        let estimate = size.min(ESTIMATE_CAP);
         self.largest_estimate = self.largest_estimate.max(estimate);
         block.planned = block.planned.max(estimate);
         if block.buffer.len() < estimate {
@@ -752,6 +763,23 @@ impl Assembler {
         let packet_id = header.packet_id;
         let stride = payload_stride(packet_size, header.header_len);
         if packet_id == 0 || stride == 0 {
+            self.stats.record_ignored_packet(IgnoredPacket::Malformed);
+            return false;
+        }
+        // A data packet that carries no data is not an arrival. Taken for one,
+        // it would pass as the block's short last packet and complete the block
+        // without that packet's data. Its gap stays open, so resend asks for
+        // the packet again. It still shows that the camera has started sending
+        // the block, which `poll` needs. Only where the data ends with a full
+        // packet does an empty one after it leave nothing out.
+        let at_end = block.announced > 0
+            && u64::from(packet_id - 1) * stride as u64 == block.announced as u64;
+        if data.is_empty() && !at_end {
+            block.any_payload = true;
+            debug!(
+                block_id = block.block_id,
+                packet_id, "ignoring a GVSP data packet that carries no data"
+            );
             self.stats.record_ignored_packet(IgnoredPacket::Malformed);
             return false;
         }
@@ -1531,6 +1559,113 @@ mod tests {
         assert_eq!(stats.snapshot().packets_size_mismatch, 4);
     }
 
+    /// A data packet that carries no data is not an arrival. Taken for one,
+    /// it passed as the block's short last packet and the block completed
+    /// without that packet's data, also when it came after the trailer, as an
+    /// answer to a resend request does (status `0x0100`). A FLIR Blackfly S
+    /// once gave a frame that was reported complete with 609 552 of its
+    /// 614 400 bytes: its 68 full packets, without the last one. An empty
+    /// packet would explain it.
+    #[test]
+    fn an_empty_last_data_packet_does_not_complete_the_block() {
+        for (extended_ids, resent) in [(false, false), (false, true), (true, true)] {
+            let (mut asm, stats) = assembler();
+            let block = BlockSpec {
+                extended_ids,
+                ..spec(3, 64, 32)
+            };
+            let mut datagrams = block_datagrams(&block, &image(2048, 41));
+            let last = datagrams.len() - 2;
+            assert_eq!(datagrams[last].kind, PacketKind::Payload);
+            datagrams[last].bytes.truncate(if extended_ids {
+                GVSP_EXTENDED_HEADER_SIZE
+            } else {
+                GVSP_HEADER_SIZE
+            });
+            if resent {
+                datagrams[last].bytes[..2].copy_from_slice(&[0x01, 0x00]);
+                datagrams.swap(last, last + 1);
+            }
+            let t0 = Instant::now();
+            assert!(feed(&mut asm, &datagrams, t0).is_empty());
+            let out = poll(&mut asm, t0 + Duration::from_secs(1));
+            assert_eq!(
+                out[0].status,
+                FrameStatus::Incomplete { missing_packets: 1 }
+            );
+            let snap = stats.snapshot();
+            assert_eq!(
+                (snap.packets_ignored_malformed, snap.packets_size_mismatch),
+                (1, 0)
+            );
+        }
+    }
+
+    /// `datagram` as data packet `id` without data.
+    fn emptied(datagram: &Datagram, id: u32) -> Datagram {
+        let mut empty = datagram.clone();
+        empty.packet_id = id;
+        empty.bytes[5..8].copy_from_slice(&id.to_be_bytes()[1..]);
+        empty.bytes.truncate(GVSP_HEADER_SIZE);
+        empty
+    }
+
+    /// An image can end exactly with a full packet. An empty one after it then
+    /// leaves nothing out, and does not cost the frame, also where `PayloadSize`
+    /// is larger than the image.
+    #[test]
+    fn an_empty_data_packet_after_the_last_of_the_data_is_accepted() {
+        for payload_size in [None, Some(1 << 20)] {
+            let (mut asm, stats) = assembler();
+            let mut config = asm.config();
+            config.payload_size = payload_size;
+            asm.set_config(config);
+            let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+            let img = image(4 * stride, 45);
+            let mut datagrams = block_datagrams(&spec(3, stride as u32, 4), &img);
+            let mut trailer = datagrams.pop().expect("the trailer");
+            trailer.packet_id = 6;
+            trailer.bytes[7] = 6;
+            datagrams.push(emptied(&datagrams[4], 5));
+            datagrams.push(trailer);
+            let out = feed(&mut asm, &datagrams, Instant::now());
+            assert_eq!(out[0].status, FrameStatus::Complete);
+            assert_eq!(out[0].payload.as_ref(), img.as_slice());
+            assert_eq!(stats.snapshot().packets_ignored_malformed, 0);
+        }
+    }
+
+    /// An empty data packet beyond the data does not turn the block's short
+    /// last packet into one in the middle, which would be refused.
+    #[test]
+    fn an_empty_data_packet_beyond_the_data_does_not_cost_the_last_one() {
+        let (mut asm, stats) = assembler();
+        let img = image(2048, 46);
+        let mut datagrams = block_datagrams(&spec(3, 64, 32), &img);
+        let at = datagrams.len() - 1;
+        let beyond = emptied(&datagrams[1], datagrams[at].packet_id);
+        datagrams.insert(at, beyond);
+        let out = feed(&mut asm, &datagrams, Instant::now());
+        assert_eq!(out[0].status, FrameStatus::Complete);
+        assert_eq!(out[0].payload.as_ref(), img.as_slice());
+        assert_eq!(stats.snapshot().packets_size_mismatch, 0);
+    }
+
+    /// An empty data packet is not an arrival, but it shows that the camera
+    /// has started sending the block. The newest block then times out without
+    /// its trailer, instead of waiting as a leader sent early.
+    #[test]
+    fn an_empty_data_packet_ends_the_wait_for_an_early_leader() {
+        let (mut asm, _) = assembler();
+        let mut datagrams = block_datagrams(&spec(1, 64, 32), &image(64 * 32, 44));
+        datagrams[1].bytes.truncate(GVSP_HEADER_SIZE);
+        let t0 = Instant::now();
+        assert!(feed(&mut asm, &datagrams[..2], t0).is_empty());
+        let out = poll(&mut asm, t0 + Duration::from_secs(1));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, FrameStatus::TrailerMissing);
+    }
+
     fn resend_assembler() -> (Assembler, StreamStatsAccumulator) {
         let stats = StreamStatsAccumulator::new();
         let mut config = AssemblyConfig::new(PACKET_SIZE);
@@ -1572,6 +1707,66 @@ mod tests {
         assert_eq!(out[0].status, FrameStatus::Complete);
         let snap = stats.snapshot();
         assert_eq!((snap.resend_requested, snap.resend_recovered), (1, 1));
+    }
+
+    /// An empty data packet leaves its gap open: resend asks for the packet,
+    /// and the block completes whole when it comes.
+    #[test]
+    fn an_empty_data_packet_is_asked_for_again() {
+        let (mut asm, stats) = resend_assembler();
+        let img = image(2048, 42);
+        let mut datagrams = block_datagrams(&spec(3, 64, 32), &img);
+        let last = datagrams.len() - 2;
+        let whole = datagrams[last].clone();
+        datagrams[last].bytes.truncate(GVSP_HEADER_SIZE);
+        let t0 = Instant::now();
+        assert!(feed(&mut asm, &datagrams, t0).is_empty());
+        assert_eq!(
+            due(&mut asm, t0 + 2 * MS),
+            vec![ResendRequest {
+                block_id: 3,
+                first: whole.packet_id,
+                last: whole.packet_id,
+                extended_ids: false
+            }]
+        );
+        let out = feed(&mut asm, &[whole], t0 + 3 * MS);
+        assert_eq!(out[0].status, FrameStatus::Complete);
+        assert_eq!(out[0].payload.as_ref(), img.as_slice());
+        let snap = stats.snapshot();
+        assert_eq!((snap.resend_requested, snap.resend_recovered), (1, 1));
+    }
+
+    /// An empty data packet in the middle of a block is asked for again too.
+    /// Taken for an arrival, it was refused as a short packet once a higher
+    /// one came, counted as a packet-size disagreement, and never asked for.
+    #[test]
+    fn an_empty_middle_data_packet_is_asked_for_again() {
+        let (mut asm, stats) = resend_assembler();
+        let img = image(2048, 43);
+        let mut datagrams = block_datagrams(&spec(3, 64, 32), &img);
+        let whole = datagrams[2].clone();
+        assert_eq!(whole.packet_id, 2);
+        datagrams[2].bytes.truncate(GVSP_HEADER_SIZE);
+        let t0 = Instant::now();
+        assert!(feed(&mut asm, &datagrams, t0).is_empty());
+        assert_eq!(
+            due(&mut asm, t0 + 2 * MS),
+            vec![ResendRequest {
+                block_id: 3,
+                first: 2,
+                last: 2,
+                extended_ids: false
+            }]
+        );
+        let out = feed(&mut asm, &[whole], t0 + 3 * MS);
+        assert_eq!(out[0].status, FrameStatus::Complete);
+        assert_eq!(out[0].payload.as_ref(), img.as_slice());
+        let snap = stats.snapshot();
+        assert_eq!(
+            (snap.packets_ignored_malformed, snap.packets_size_mismatch),
+            (1, 0)
+        );
     }
 
     /// A block whose missing packets exceed its budget is counted once in

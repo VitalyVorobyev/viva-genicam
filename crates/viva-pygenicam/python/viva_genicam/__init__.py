@@ -32,6 +32,7 @@ from .errors import (
     GenicamError,
     MissingChunkFeatureError,
     ParseError,
+    TimeoutError,
     TransportError,
     UnsupportedPixelFormatError,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "GenicamError",
     "GenApiError",
     "TransportError",
+    "TimeoutError",
     "ParseError",
     "MissingChunkFeatureError",
     "UnsupportedPixelFormatError",

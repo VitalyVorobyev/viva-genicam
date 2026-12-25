@@ -13,6 +13,7 @@ mod classes {
     pyo3::create_exception!(viva_genicam, GenicamError, PyException);
     pyo3::create_exception!(viva_genicam, GenApiError, GenicamError);
     pyo3::create_exception!(viva_genicam, TransportError, GenicamError);
+    pyo3::create_exception!(viva_genicam, TimeoutError, TransportError);
     pyo3::create_exception!(viva_genicam, ParseError, GenicamError);
     pyo3::create_exception!(viva_genicam, MissingChunkFeatureError, GenicamError);
     pyo3::create_exception!(viva_genicam, UnsupportedPixelFormatError, GenicamError);
@@ -21,7 +22,7 @@ mod classes {
 use classes::{
     GenApiError as GenApiErrorPy, GenicamError as GenicamErrorPy,
     MissingChunkFeatureError as MissingChunkFeatureErrorPy, ParseError as ParseErrorPy,
-    TransportError as TransportErrorPy,
+    TimeoutError as TimeoutErrorPy, TransportError as TransportErrorPy,
     UnsupportedPixelFormatError as UnsupportedPixelFormatErrorPy,
 };
 
@@ -29,6 +30,7 @@ pub(crate) fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> 
     m.add("GenicamError", py.get_type::<GenicamErrorPy>())?;
     m.add("GenApiError", py.get_type::<GenApiErrorPy>())?;
     m.add("TransportError", py.get_type::<TransportErrorPy>())?;
+    m.add("TimeoutError", py.get_type::<TimeoutErrorPy>())?;
     m.add("ParseError", py.get_type::<ParseErrorPy>())?;
     m.add(
         "MissingChunkFeatureError",
@@ -59,7 +61,6 @@ pub(crate) fn to_py(err: GenicamError) -> PyErr {
         | GenicamError::U3v { .. }
         | GenicamError::Network { .. }
         | GenicamError::Io(_)
-        | GenicamError::Timeout(_)
         | GenicamError::NotInControl(_)
         | GenicamError::PacketTooSmall { .. }
         | GenicamError::PacketTooLarge { .. }
@@ -73,6 +74,7 @@ pub(crate) fn to_py(err: GenicamError) -> PyErr {
         | GenicamError::TimeSync(_)
         | GenicamError::Task { .. }
         | GenicamError::Panicked(_) => TransportErrorPy::new_err(message),
+        GenicamError::Timeout(_) => TimeoutErrorPy::new_err(message),
         GenicamError::MissingChunkFeature(name) => MissingChunkFeatureErrorPy::new_err(name),
         GenicamError::UnsupportedPixelFormat(fmt) => {
             UnsupportedPixelFormatErrorPy::new_err(fmt.to_string())
@@ -96,6 +98,11 @@ pub(crate) fn gige_only(what: &str) -> PyErr {
 
 pub(crate) fn transport_error<S: Into<String>>(msg: S) -> PyErr {
     TransportErrorPy::new_err(msg.into())
+}
+
+/// A wait that ran out: `TimeoutError`, a `TransportError`.
+pub(crate) fn timeout_error<S: Into<String>>(msg: S) -> PyErr {
+    TimeoutErrorPy::new_err(msg.into())
 }
 
 pub(crate) fn parse_error<S: Into<String>>(msg: S) -> PyErr {

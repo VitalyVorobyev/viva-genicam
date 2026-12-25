@@ -105,7 +105,9 @@ class FrameStream:
     def next_frame(self, timeout_ms: Optional[int] = None) -> Optional[Frame]:
         """Pull the next frame with an optional per-call timeout in ms.
 
-        Returns ``None`` on a clean stream end; raises on error or timeout.
+        Returns ``None`` on a clean stream end. Raises ``vg.TimeoutError``
+        when nothing arrives in time, and a plain ``TransportError`` when the
+        stream fails.
         """
         native = self._native.next_frame(timeout_ms)
         return None if native is None else Frame(native)
@@ -116,7 +118,9 @@ class FrameStream:
 
         :meth:`next_frame` hands out event data as a frame of raw bytes;
         this tells the two apart. A USB3 Vision stream returns frames.
-        Returns ``None`` on a clean stream end; raises on error or timeout.
+        Returns ``None`` on a clean stream end. Raises ``vg.TimeoutError``
+        when nothing arrives in time, and a plain ``TransportError`` when the
+        stream fails.
         """
         native = self._native.next_block(timeout_ms)
         if native is None:

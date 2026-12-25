@@ -403,6 +403,7 @@ An in-process fake USB3 Vision camera. No USB enumeration finds it, so
 GenicamError                      # base class
 ├── GenApiError
 ├── TransportError
+│   └── TimeoutError              # a frame or event wait ran out
 ├── ParseError
 ├── MissingChunkFeatureError
 └── UnsupportedPixelFormatError

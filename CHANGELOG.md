@@ -10,6 +10,14 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Added
+
+- **`vg.TimeoutError`, a `TransportError`, in Python.** A wait for a frame or
+  an event that runs out raises it, so a caller can tell that from a stream
+  that failed without matching the message. A GigE Vision camera that has gone
+  away falls silent, so that is a `TimeoutError` too. `except
+  vg.TransportError:` still catches both ([#PR]).
+
 ## Releases
 
 | Series | Releases | File |

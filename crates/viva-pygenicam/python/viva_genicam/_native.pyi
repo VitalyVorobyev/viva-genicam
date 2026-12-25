@@ -55,6 +55,12 @@ class GigeDeviceInfo:
     def manufacturer(self) -> Optional[str]: ...
     @property
     def model(self) -> Optional[str]: ...
+    @property
+    def serial(self) -> Optional[str]: ...
+    @property
+    def user_name(self) -> Optional[str]: ...
+    @property
+    def version(self) -> Optional[str]: ...
 
 @final
 class U3vDeviceInfo:
@@ -271,6 +277,9 @@ class FakeGigeCamera:
     GROUP_KEY: ClassVar[int]
     GROUP_MASK: ClassVar[int]
     MAC: ClassVar[str]
+    SERIAL: ClassVar[str]
+    USER_NAME: ClassVar[str]
+    VERSION: ClassVar[str]
     REGISTERS: ClassVar[dict[str, int]]
     def __new__(
         cls,

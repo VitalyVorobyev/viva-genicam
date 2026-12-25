@@ -10,13 +10,22 @@ from . import _native
 
 @dataclass(frozen=True)
 class GigeDeviceInfo:
-    """A discovered GigE Vision camera."""
+    """A discovered GigE Vision camera.
+
+    ``serial`` is the serial number as printed on the device, ``user_name``
+    its user-programmable name and ``version`` its device version string, as
+    the camera's discovery answer gives them; each is ``None`` when the answer
+    leaves it empty.
+    """
 
     ip: str
     mac: str
     manufacturer: Optional[str]
     model: Optional[str]
     transport: Literal["gige"] = "gige"
+    serial: Optional[str] = None
+    user_name: Optional[str] = None
+    version: Optional[str] = None
     _handle: Any = field(default=None, repr=False, compare=False)
 
     @classmethod
@@ -26,6 +35,9 @@ class GigeDeviceInfo:
             mac=native.mac,
             manufacturer=native.manufacturer,
             model=native.model,
+            serial=native.serial,
+            user_name=native.user_name,
+            version=native.version,
             _handle=native,
         )
 
@@ -36,6 +48,9 @@ class GigeDeviceInfo:
             "manufacturer": self.manufacturer,
             "model": self.model,
             "transport": self.transport,
+            "serial": self.serial,
+            "user_name": self.user_name,
+            "version": self.version,
         }
 
 

@@ -10,6 +10,14 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Added
+
+- **`serial`, `user_name` and `version` on Python's `GigeDeviceInfo`.** The
+  Rust `DeviceInfo` already carried them from the camera's discovery answer;
+  Python now has them too, so a program can find a camera by its serial number
+  without opening it. `FakeGigeCamera` has the values it reports as `SERIAL`,
+  `USER_NAME` and `VERSION` ([#PR]).
+
 ## Releases
 
 | Series | Releases | File |

@@ -23,6 +23,9 @@ class GigeDeviceInfo:
     manufacturer: Optional[str]
     model: Optional[str]
     transport: Literal["gige"]
+    serial: Optional[str]
+    user_name: Optional[str]
+    version: Optional[str]
 
 @dataclass(frozen=True)
 class U3vDeviceInfo:
@@ -376,6 +379,7 @@ class FakeGigeCamera:
     def writes(self) -> int: ...
     REGISTERS: Mapping[str, int]                     # its register map
     DEVICE_KEY: int; GROUP_KEY: int; GROUP_MASK: int; MAC: str
+    SERIAL: str; USER_NAME: str; VERSION: str        # what discovery reports
 ```
 
 An in-process fake GigE Vision camera, for tests and demos without hardware.

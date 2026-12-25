@@ -90,6 +90,18 @@ impl PyFakeGigeCamera {
     #[classattr]
     const GROUP_MASK: u32 = viva_fake_gige::FAKE_GROUP_MASK;
 
+    /// The serial number the fake reports in discovery.
+    #[classattr]
+    const SERIAL: &'static str = viva_fake_gige::FAKE_SERIAL;
+
+    /// The user-defined name the fake reports in discovery.
+    #[classattr]
+    const USER_NAME: &'static str = viva_fake_gige::FAKE_USER_NAME;
+
+    /// The device version the fake reports in discovery.
+    #[classattr]
+    const VERSION: &'static str = viva_fake_gige::FAKE_VERSION;
+
     /// The fake's MAC address, as discovery reports it.
     #[classattr]
     #[allow(non_snake_case)]

@@ -16,7 +16,9 @@ release opens with what to read before upgrading.
   an event that runs out raises it, so a caller can tell that from a stream
   that failed without matching the message. A GigE Vision camera that has gone
   away falls silent, so that is a `TimeoutError` too. `except
-  vg.TransportError:` still catches both ([#PR]).
+  vg.TransportError:` still catches both ([#258]).
+
+[#258]: https://github.com/VitalyVorobyev/viva-genicam/pull/258
 
 ## Releases
 

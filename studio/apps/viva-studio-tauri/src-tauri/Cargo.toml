@@ -1,6 +1,6 @@
 [package]
 name = "viva_studio_tauri"
-version = "0.13.1"
+version = "0.13.2"
 description = "Viva Studio desktop app"
 edition = "2024"
 build = "build.rs"

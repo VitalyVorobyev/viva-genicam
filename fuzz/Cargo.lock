@@ -343,7 +343,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "viva-genapi"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "bytes",
  "thiserror",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "viva-genapi-xml"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "flate2",
  "quick-xml",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "viva-gencp"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "bitflags",
  "bytes",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "viva-genicam"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "viva-gige"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "bytes",
  "fastrand",
@@ -415,11 +415,11 @@ dependencies = [
 
 [[package]]
 name = "viva-pfnc"
-version = "0.13.1"
+version = "0.13.2"
 
 [[package]]
 name = "viva-sfnc"
-version = "0.13.1"
+version = "0.13.2"
 
 [[package]]
 name = "wasi"

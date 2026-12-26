@@ -56,6 +56,9 @@ release opens with what to read before upgrading.
   `is_implemented` and `is_available` also evaluate the predicates of each node
   the feature takes its value from through `<pValue>`, so `feature_state`
   reports it, and a write to it is refused as `Unavailable`.
+- **An `<Enumeration>` can be a `<pIndex>`, `<pAddress>` or `<pLength>`
+  provider.** The reference was refused as "an Enumeration, not an Integer";
+  its integer value is now read, as in a formula.
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257

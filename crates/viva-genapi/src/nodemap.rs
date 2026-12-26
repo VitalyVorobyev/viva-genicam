@@ -632,11 +632,11 @@ impl NodeMap {
         // Delegate to pValue node if present.
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.get_integer(&pv, io);
+            return self.get_referenced_integer(&pv, io);
         }
         if let Some(indexed) = &node.indexed {
             return match self.indexed_value(name, indexed, io)? {
-                (_, IndexedSrc::FromNode(target)) => self.get_integer(target, io),
+                (_, IndexedSrc::FromNode(target)) => self.get_referenced_integer(target, io),
                 (slot, IndexedSrc::Literal(start)) => Ok(indexed
                     .written
                     .borrow()
@@ -677,6 +677,22 @@ impl NodeMap {
             node.raw_cache.replace(None);
         }
         Ok(value)
+    }
+
+    /// Read the integer a node references: an `<Integer>`, or an
+    /// `<Enumeration>`, whose integer value is its current entry's.
+    ///
+    /// An enumeration is an integer node in GenApi, as it already is in a
+    /// formula: wherever an element names a node for an integer (`<pIndex>`,
+    /// `<pAddress>`, `<pLength>`, `<pValue>`, an entry's `<pValue>`), one
+    /// serves. A selector declared as an enumeration indexes registers this
+    /// way. [`NodeMap::get_integer`] on the enumeration itself stays a type
+    /// error.
+    fn get_referenced_integer(&self, name: &str, io: &dyn RegisterIo) -> Result<i64, GenApiError> {
+        match self.nodes.get(name) {
+            Some(Node::Enum(_)) => self.get_enum_numeric(name, io),
+            _ => self.get_integer(name, io),
+        }
     }
 
     /// Write an integer feature and update dependent caches.
@@ -1347,7 +1363,7 @@ impl NodeMap {
         io: &dyn RegisterIo,
     ) -> Result<(Option<i64>, &'a IndexedSrc<T>), GenApiError> {
         let table = &indexed.table;
-        let index = self.get_integer(&table.index, io)?;
+        let index = self.get_referenced_integer(&table.index, io)?;
         if let Some(entry) = table.entries.iter().find(|entry| entry.index == index) {
             trace!(node = %name, index, "indexed value: entry");
             return Ok((Some(index), &entry.value));
@@ -1802,7 +1818,7 @@ impl NodeMap {
         match &entry.value {
             EnumValueSrc::Literal(value) => Ok(*value),
             EnumValueSrc::FromNode(provider) => {
-                let value = self.get_integer(provider, io)?;
+                let value = self.get_referenced_integer(provider, io)?;
                 trace!(
                     enum_node = %node.name,
                     entry = %entry.name,
@@ -1897,7 +1913,7 @@ impl NodeMap {
         provider: &str,
         io: &dyn RegisterIo,
     ) -> Result<u32, GenApiError> {
-        let len = self.get_integer(provider, io)?;
+        let len = self.get_referenced_integer(provider, io)?;
         u32::try_from(len).map_err(|_| GenApiError::BadLength {
             name: node.to_string(),
             length_node: provider.to_string(),
@@ -1958,16 +1974,16 @@ impl NodeMap {
             // offset from the chunk's end, read back as `i64` by `locate`.
             AddressTerm::Fixed(offset) => Ok(*offset as u64),
             AddressTerm::Node(provider) => {
-                let value = self.get_integer(provider, io)?;
+                let value = self.get_referenced_integer(provider, io)?;
                 u64::try_from(value).map_err(|_| bad(value))
             }
             AddressTerm::Index { node, offset } => {
-                let index = self.get_integer(node, io)?;
+                let index = self.get_referenced_integer(node, io)?;
                 let index = u64::try_from(index).map_err(|_| bad(index))?;
                 let stride = match offset {
                     IndexOffset::Fixed(stride) => *stride,
                     IndexOffset::Node(provider) => {
-                        let value = self.get_integer(provider, io)?;
+                        let value = self.get_referenced_integer(provider, io)?;
                         u64::try_from(value).map_err(|_| bad(value))?
                     }
                     // A bare `<pIndex>` strides by the register length.

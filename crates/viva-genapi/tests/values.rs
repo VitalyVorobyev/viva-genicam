@@ -1289,3 +1289,59 @@ fn an_embedded_intswissknife_is_an_address_term() {
     );
     assert!(nodemap.skipped().is_empty(), "{:?}", nodemap.skipped());
 }
+
+// ── An enumeration as an index ──────────────────────────────────────────────
+
+/// A selector declared as an `<Enumeration>` indexes both a register address
+/// and a table of values, as the timing selector of a frame grabber does. The
+/// entries' values are not the entry positions.
+const ENUM_INDEX_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="Selector">
+    <EnumEntry Name="First"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="Third"><Value>3</Value></EnumEntry>
+    <pValue>SelectorReg</pValue>
+  </Enumeration>
+  <IntReg Name="SelectorReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="PerSelector"><Address>0x400</Address><pIndex Offset="4">Selector</pIndex><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <Integer Name="Indexed">
+    <pIndex>Selector</pIndex>
+    <ValueIndexed Index="1">10</ValueIndexed>
+    <ValueIndexed Index="3">30</ValueIndexed>
+    <ValueDefault>-1</ValueDefault>
+  </Integer>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn an_enumeration_can_index_a_register_address() {
+    let mut nodemap = nodemap(ENUM_INDEX_XML);
+    let io = MemIo::with(&[
+        (0x100, 3u32.to_le_bytes().to_vec()),
+        (0x404, 11u32.to_le_bytes().to_vec()),
+        (0x40C, 33u32.to_le_bytes().to_vec()),
+    ]);
+    assert_eq!(nodemap.get_integer("PerSelector", &io).expect("Third"), 33);
+    nodemap.set_enum("Selector", "First", &io).expect("First");
+    assert_eq!(nodemap.get_integer("PerSelector", &io).expect("First"), 11);
+    nodemap.set_integer("PerSelector", 12, &io).expect("write");
+    assert_eq!(io.writes_to(0x404), vec![12u32.to_le_bytes().to_vec()]);
+}
+
+#[test]
+fn an_enumeration_can_index_a_table_of_values() {
+    let mut nodemap = nodemap(ENUM_INDEX_XML);
+    let io = MemIo::with(&[(0x100, 3u32.to_le_bytes().to_vec())]);
+    assert_eq!(nodemap.get_integer("Indexed", &io).expect("Third"), 30);
+    nodemap.set_enum("Selector", "First", &io).expect("First");
+    assert_eq!(nodemap.get_integer("Indexed", &io).expect("First"), 10);
+}
+
+/// Only a reference is relaxed: asking an enumeration for its integer
+/// through the public getter stays a type error.
+#[test]
+fn an_enumeration_is_still_not_an_integer_feature() {
+    let nodemap = nodemap(ENUM_INDEX_XML);
+    let io = MemIo::default();
+    assert!(nodemap.get_integer("Selector", &io).is_err());
+}

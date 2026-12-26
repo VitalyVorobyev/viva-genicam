@@ -10,6 +10,12 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An `<Enumeration>` can be a `<pIndex>`, `<pAddress>` or `<pLength>`
+  provider.** The reference was refused as "an Enumeration, not an Integer";
+  its integer value is now read, as in a formula.
+
 ## Releases
 
 | Series | Releases | File |

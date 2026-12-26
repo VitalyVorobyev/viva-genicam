@@ -446,6 +446,11 @@ pub struct NodeMeta {
     /// given".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub value_copies: Vec<String>,
+    /// How many of [`value_copies`](Self::value_copies), from the first, the
+    /// document gives before the node's `<pValue>`: those are written before
+    /// it, the others after. Zero without a `<pValue>`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copies_before_value: usize,
     /// Child elements the parser read past without interpreting them, by
     /// tag, in document order: `<Extension>`, `<DocuURL>`, or something that
     /// changes the value and is not supported yet. A child of an
@@ -454,6 +459,10 @@ pub struct NodeMeta {
     /// [`XmlModel::ignored`] lists them for a whole document.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// `<Cachable>`: whether a register's value may be answered from a cache.
@@ -3280,6 +3289,48 @@ mod tests {
         let meta = only_meta(&model);
         assert_eq!(meta.value_copies, ["A", "B"]);
         assert!(meta.ignored.is_empty(), "{:?}", meta.ignored);
+    }
+
+    /// §2.8.5: values are written "in the order in which they are given", so
+    /// the copies before the `<pValue>` are told from those after it, for
+    /// every element that takes a value. The TIS DMK 33GP2000e and 33GX174
+    /// give `ActionDeviceKey` its copy first.
+    #[test]
+    fn copies_before_the_p_value_are_counted() {
+        let targets = "<pValueCopy>A</pValueCopy><pValueCopy/><pValue>R</pValue>\
+                       <pValueCopy>B</pValueCopy>";
+        for (tag, own) in [
+            ("Integer", ""),
+            ("Float", ""),
+            ("Boolean", ""),
+            (
+                "Enumeration",
+                r#"<EnumEntry Name="Off"><Value>0</Value></EnumEntry>"#,
+            ),
+        ] {
+            let model = parse_fragment(&format!(r#"<{tag} Name="N">{own}{targets}</{tag}>"#));
+            let meta = model.nodes[0].meta();
+            assert_eq!(meta.value_copies, ["A", "B"], "{tag}");
+            assert_eq!(meta.copies_before_value, 1, "{tag}");
+            assert!(meta.ignored.is_empty(), "{tag}: {:?}", meta.ignored);
+        }
+        let model = parse_fragment(
+            r#"<Integer Name="I"><pValueCopy>A</pValueCopy><Value>0</Value></Integer>"#,
+        );
+        assert_eq!(only_meta(&model).value_copies, ["A"]);
+        assert_eq!(only_meta(&model).copies_before_value, 0, "no <pValue>");
+    }
+
+    /// A `<pValueCopy>` on an element whose copies are not written is
+    /// recorded as read past, not lost.
+    #[test]
+    fn a_copy_on_a_converter_is_recorded_as_ignored() {
+        let model = parse_fragment(
+            r#"<Converter Name="C"><FormulaTo>FROM</FormulaTo><FormulaFrom>TO</FormulaFrom><pValue>R</pValue><pValueCopy>A</pValueCopy></Converter>"#,
+        );
+        let meta = model.nodes[0].meta();
+        assert!(meta.value_copies.is_empty(), "{:?}", meta.value_copies);
+        assert_eq!(meta.ignored, ["pValueCopy"]);
     }
 
     /// Regression for issue #122: The Imaging Source's DMK 33GP2000e ships its

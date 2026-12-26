@@ -199,6 +199,16 @@ fn value_provider(node: &Node) -> Option<&str> {
 /// event port is bounded by the data attached to it instead.
 pub(crate) const MAX_DEVICE_LENGTH: u32 = 16 * 1024 * 1024;
 
+/// What a node is written, as its `<pValueCopy>` targets get it.
+#[derive(Debug, Clone, Copy)]
+enum Written {
+    /// An integer, a float, or an enumeration entry's value.
+    Number(SkValue),
+    /// A boolean, with its `<OnValue>` or `<OffValue>`. Another boolean takes
+    /// the state: an `<OffValue>` need not be zero.
+    Flag { on: bool, raw: i64 },
+}
+
 /// A restriction parameter of a numeric node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Limit {
@@ -320,14 +330,15 @@ impl NodeMap {
     /// The nodes whose value or state may change when `name` is written.
     ///
     /// A write reaches the register at the end of `name`'s `<pValue>` chain
-    /// (through any entry an indexed value can select), and from there it can
-    /// move anything that depends on a node along that chain — directly or
-    /// through other nodes: a converter reading the same register, a node
-    /// whose `<pMin>`/`<pMax>`, address, `pIsAvailable` or `pIsLocked` refers
-    /// to it, a node the selector `name` selects, a node naming it as a
-    /// `<pInvalidator>`. All of them are returned, sorted, without `name`
-    /// itself; a viewer re-reads the ones it shows, so that writing
-    /// `BalanceRatioSelector` refreshes `BalanceRatio` (backlog ST-30).
+    /// (through any entry an indexed value can select) and of each
+    /// `<pValueCopy>` target's, and from there it can move anything that
+    /// depends on a node along those chains — directly or through other nodes:
+    /// a converter reading the same register, a node whose `<pMin>`/`<pMax>`,
+    /// address, `pIsAvailable` or `pIsLocked` refers to it, a node the
+    /// selector `name` selects, a node naming it as a `<pInvalidator>`. All of
+    /// them are returned, sorted, without `name` itself; a viewer re-reads the
+    /// ones it shows, so that writing `BalanceRatioSelector` refreshes
+    /// `BalanceRatio` (backlog ST-30).
     ///
     /// Empty for an unknown name.
     pub fn invalidated_by(&self, name: &str) -> Vec<String> {
@@ -335,7 +346,7 @@ impl NodeMap {
             return Vec::new();
         }
         let mut seen: HashSet<&str> = HashSet::new();
-        let mut pending: Vec<&str> = self.value_reach(name);
+        let mut pending: Vec<&str> = self.write_reach(name);
         while let Some(current) = pending.pop() {
             if !seen.insert(current) {
                 continue;
@@ -430,6 +441,23 @@ impl NodeMap {
     /// once: the nodes whose caches can hold `start`'s value.
     /// [`NodeMap::value_chain`] is the `<pValue>` part.
     pub(crate) fn value_reach<'a>(&'a self, start: &'a str) -> Vec<&'a str> {
+        self.reach(start, |_| &[])
+    }
+
+    /// Every node a write of `start` may pass through: its
+    /// [`NodeMap::value_reach`], and that of each `<pValueCopy>` target met
+    /// on the way.
+    fn write_reach<'a>(&'a self, start: &'a str) -> Vec<&'a str> {
+        self.reach(start, |node| &node.meta().value_copies)
+    }
+
+    /// `start` followed by its [`value_providers`] and the nodes `also` adds
+    /// to them, theirs, and so on, each once.
+    fn reach<'a>(
+        &'a self,
+        start: &'a str,
+        also: impl Fn(&'a Node) -> &'a [String],
+    ) -> Vec<&'a str> {
         let mut reach = vec![start];
         let mut next = 0;
         while let Some(&current) = reach.get(next) {
@@ -437,9 +465,10 @@ impl NodeMap {
             let Some(node) = self.nodes.get(current) else {
                 continue;
             };
-            for provider in value_providers(node) {
-                if !reach.contains(&provider) {
-                    reach.push(provider);
+            let also = also(node).iter().map(String::as_str);
+            for next in value_providers(node).into_iter().chain(also) {
+                if !reach.contains(&next) {
+                    reach.push(next);
                 }
             }
         }
@@ -681,40 +710,112 @@ impl NodeMap {
 
     /// Write an integer feature and update dependent caches.
     ///
-    /// A node that declares `<pValueCopy>` targets writes each of them the
-    /// same value, in declaration order, once the node itself is written
-    /// (GenICam Standard v2.1.1 §2.8.5). A copy that fails is reported after
-    /// the writes before it have reached the device.
+    /// GenICam Standard v2.1.1 §2.8.5: "SetValue writes to the pValue and the
+    /// pValueCopy sub-nodes in the order in which they are given". The node's
+    /// own access, availability, lock and range are checked before the first
+    /// of these writes. A write that fails ends the sequence and its error is
+    /// returned; those before it have reached the device.
+    ///
+    /// A copy takes the value as the kind of node it is: a float of that
+    /// value, a boolean that is on unless it is zero, the `<Enumeration>`
+    /// entry with that value. Copies that lead back to a node being written
+    /// are refused with [`GenApiError::ExprEval`] when the write gets there.
     pub fn set_integer(
         &mut self,
         name: &str,
         value: i64,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
-        self.write_integer(name, value, io)?;
-        self.write_integer_copies(name, value, io)
+        self.write_integer(name, value, io, &mut HashSet::new())
     }
 
-    /// Write `value` to each `<pValueCopy>` target of `name`, in order.
-    fn write_integer_copies(
+    /// Write `name` and its `<pValueCopy>` targets in the order the document
+    /// gives them, `own` being the write of the node itself: to its
+    /// `<pValue>`, its register, or the value it holds.
+    ///
+    /// Every write of a node that can lead to another passes here, after the
+    /// node's own checks. `stack` holds the nodes the write is passing
+    /// through; meeting one of them again is a cycle. It is not unwound on an
+    /// error, which ends the whole write.
+    fn write_in_order(
         &mut self,
         name: &str,
-        value: i64,
+        written: Written,
         io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+        own: impl FnOnce(&mut Self, &mut HashSet<String>) -> Result<(), GenApiError>,
     ) -> Result<(), GenApiError> {
-        for target in self.value_copies(name) {
-            debug!(node = %name, %target, value, "write pValueCopy");
-            self.set_integer(&target, value, io)?;
+        if !stack.insert(name.to_string()) {
+            return Err(GenApiError::eval(
+                name,
+                SkEvalError::Cycle(name.to_string()),
+            ));
         }
+        let (copies, before) = self
+            .nodes
+            .get(name)
+            .map(|node| {
+                let meta = node.meta();
+                (meta.value_copies.clone(), meta.copies_before_value)
+            })
+            .unwrap_or_default();
+        let (before, after) = copies.split_at(before.min(copies.len()));
+        for target in before {
+            self.write_copy(name, target, written, io, stack)?;
+        }
+        own(self, stack)?;
+        for target in after {
+            self.write_copy(name, target, written, io, stack)?;
+        }
+        stack.remove(name);
         Ok(())
     }
 
-    /// `name`'s `<pValueCopy>` targets, in declaration order.
-    fn value_copies(&self, name: &str) -> Vec<String> {
-        self.nodes
-            .get(name)
-            .map(|node| node.meta().value_copies.clone())
-            .unwrap_or_default()
+    /// Write what `name` is written to its `<pValueCopy>` `target`.
+    fn write_copy(
+        &mut self,
+        name: &str,
+        target: &str,
+        written: Written,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        debug!(node = %name, %target, ?written, "write pValueCopy");
+        match (written, self.nodes.get(target)) {
+            (Written::Flag { on, .. }, Some(Node::Boolean(_))) => {
+                self.write_bool(target, on, io, stack)
+            }
+            (Written::Flag { raw, .. }, _) => {
+                self.write_number(target, SkValue::Int(raw), io, stack)
+            }
+            (Written::Number(value), _) => self.write_number(target, value, io, stack),
+        }
+    }
+
+    /// Write a number to `target` as the kind of node it is: what a converter
+    /// writes to its `<pValue>`, and a node to its copies.
+    ///
+    /// An integer target takes a float rounded, a boolean is on unless the
+    /// number is zero, and an enumeration takes the entry with that value.
+    fn write_number(
+        &mut self,
+        target: &str,
+        value: SkValue,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        match self.nodes.get(target) {
+            Some(Node::Float(_) | Node::Converter(_)) => {
+                self.write_float(target, value.as_f64(), io, stack)
+            }
+            Some(Node::Boolean(_)) => self.write_bool(target, value.is_truthy(), io, stack),
+            Some(Node::Enum(node)) => {
+                let entry = self.lookup_enum_entry(node, sk_to_i64(target, value)?, io)?;
+                self.write_enum(target, &entry, io, stack)
+            }
+            Some(_) => self.write_integer(target, sk_to_i64(target, value)?, io, stack),
+            None => Err(GenApiError::NodeNotFound(target.to_string())),
+        }
     }
 
     fn write_integer(
@@ -722,9 +823,10 @@ impl NodeMap {
         name: &str,
         value: i64,
         io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
     ) -> Result<(), GenApiError> {
         if let Some(Node::IntConverter(_)) = self.nodes.get(name) {
-            return self.set_int_converter(name, value, io);
+            return self.write_int_converter(name, value, io, stack);
         }
         let node = self.get_integer_node(name)?;
         self.ensure_writable_now(name, &node.access, io)?;
@@ -732,6 +834,20 @@ impl NodeMap {
         // bind the write even when the register behind it declares none
         // (backlog GA-37).
         self.ensure_integer_in_range(name, value, io)?;
+        let written = Written::Number(SkValue::Int(value));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.store_integer(name, value, io, stack)
+        })
+    }
+
+    /// Write an integer node itself, its checks passed and its copies apart.
+    fn store_integer(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         let node = self.get_integer_node(name)?;
         // GenICam Standard v2.1.1 §2.8.5: an integer with a `<Value>` is "a
         // 'floating' variable that can be set by the user to any value
@@ -745,13 +861,13 @@ impl NodeMap {
         }
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.set_integer(&pv, value, io);
+            return self.write_integer(&pv, value, io, stack);
         }
         if let Some(indexed) = &node.indexed {
             match self.indexed_value(name, indexed, io)? {
                 (_, IndexedSrc::FromNode(target)) => {
                     let target = target.clone();
-                    return self.set_integer(&target, value, io);
+                    return self.write_integer(&target, value, io, stack);
                 }
                 (slot, IndexedSrc::Literal(_)) => {
                     debug!(node = %name, ?slot, value, "write indexed constant");
@@ -876,21 +992,15 @@ impl NodeMap {
 
     /// Write a floating point feature using the scale/offset conversion.
     ///
-    /// A node that declares `<pValueCopy>` targets writes each of them the
-    /// same value, in declaration order, once the node itself is written
-    /// (GenICam Standard v2.1.1 §2.8.5).
+    /// Its `<pValueCopy>` targets are written as [`NodeMap::set_integer`]
+    /// says, an integer one with the value rounded to the nearest integer.
     pub fn set_float(
         &mut self,
         name: &str,
         value: f64,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
-        self.write_float(name, value, io)?;
-        for target in self.value_copies(name) {
-            debug!(node = %name, %target, value, "write pValueCopy");
-            self.set_float(&target, value, io)?;
-        }
-        Ok(())
+        self.write_float(name, value, io, &mut HashSet::new())
     }
 
     fn write_float(
@@ -898,11 +1008,12 @@ impl NodeMap {
         name: &str,
         value: f64,
         io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
     ) -> Result<(), GenApiError> {
         match self.nodes.get(name) {
-            Some(Node::Converter(_)) => return self.set_converter(name, value, io),
+            Some(Node::Converter(_)) => return self.write_converter(name, value, io, stack),
             Some(Node::IntConverter(_)) => {
-                return self.set_int_converter(name, round_to_i64(name, value)?, io);
+                return self.write_int_converter(name, round_to_i64(name, value)?, io, stack);
             }
             _ => {}
         }
@@ -912,6 +1023,20 @@ impl NodeMap {
         // float's increment "is not verified on writing" (GenICam Standard
         // v2.1.1 §2.8.9).
         self.ensure_float_in_range(name, value, io)?;
+        let written = Written::Number(SkValue::Float(value));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.store_float(name, value, io, stack)
+        })
+    }
+
+    /// Write a float node itself, its checks passed and its copies apart.
+    fn store_float(
+        &mut self,
+        name: &str,
+        value: f64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         let node = self.get_float_node(name)?;
         // A floating float has no register: the value lives here, as a
         // floating integer's does (§2.8.9 gives a `<Float>` the `<Value>` of
@@ -924,13 +1049,13 @@ impl NodeMap {
         }
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.set_float(&pv, value, io);
+            return self.write_float(&pv, value, io, stack);
         }
         if let Some(indexed) = &node.indexed {
             match self.indexed_value(name, indexed, io)? {
                 (_, IndexedSrc::FromNode(target)) => {
                     let target = target.clone();
-                    return self.set_float(&target, value, io);
+                    return self.write_float(&target, value, io, stack);
                 }
                 (slot, IndexedSrc::Literal(_)) => {
                     debug!(node = %name, ?slot, value, "write indexed constant");
@@ -1045,25 +1170,24 @@ impl NodeMap {
     /// `TestPattern=GreyHorizontalRamp`, which it does not implement, read it
     /// back, and streamed zeros.
     ///
-    /// The entry's value is also written to each `<pValueCopy>` target, in
-    /// declaration order (GenICam Standard v2.1.1 §2.8.5).
+    /// The entry's value is what its `<pValueCopy>` targets are written, as
+    /// [`NodeMap::set_integer`] says.
     pub fn set_enum(
         &mut self,
         name: &str,
         entry: &str,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
-        let raw = self.write_enum(name, entry, io)?;
-        self.write_integer_copies(name, raw, io)
+        self.write_enum(name, entry, io, &mut HashSet::new())
     }
 
-    /// Write the entry and return its integer value.
     fn write_enum(
         &mut self,
         name: &str,
         entry: &str,
         io: &dyn RegisterIo,
-    ) -> Result<i64, GenApiError> {
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         let node = self.get_enum_node(name)?;
         self.ensure_writable_now(name, &node.access, io)?;
         let entry_decl = node
@@ -1082,15 +1206,33 @@ impl NodeMap {
         }
         let raw = self.resolve_enum_entry_value(node, entry_decl, io)?;
         let self_clearing = entry_decl.is_self_clearing;
+        let written = Written::Number(SkValue::Int(raw));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.store_enum(name, entry, raw, self_clearing, io, stack)
+        })
+    }
+
+    /// Write an enumeration itself, its checks passed and its copies apart:
+    /// `raw` is `entry`'s value.
+    fn store_enum(
+        &mut self,
+        name: &str,
+        entry: &str,
+        raw: i64,
+        self_clearing: bool,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        let node = self.get_enum_node(name)?;
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            self.set_integer(&pv, raw, io)?;
+            self.write_integer(&pv, raw, io, stack)?;
             // Re-borrow node after mutable self call.
             let node = self.get_enum_node(name)?;
             node.invalidate();
             self.note_entry(name, self_clearing);
             self.invalidate_dependents(name);
-            return Ok(raw);
+            return Ok(());
         }
         // A floating enumeration has no register: the entry lives here, as a
         // floating integer's value does (GenICam Standard v2.1.1 §2.8.5).
@@ -1099,7 +1241,7 @@ impl NodeMap {
             node.floating.replace(Some(raw));
             node.value_cache.replace(None);
             self.invalidate_dependents(name);
-            return Ok(raw);
+            return Ok(());
         }
         let addressing = node
             .addressing
@@ -1112,7 +1254,7 @@ impl NodeMap {
         node.value_cache.replace(None);
         self.note_entry(name, self_clearing);
         self.invalidate_dependents(name);
-        Ok(raw)
+        Ok(())
     }
 
     /// Whether `entry` of the enumeration `name` can be selected now: its
@@ -1563,22 +1705,16 @@ impl NodeMap {
 
     /// Write a boolean feature.
     ///
-    /// The on or off value is also written to each `<pValueCopy>` target, in
-    /// declaration order (GenICam Standard v2.1.1 §2.8.5).
+    /// Its `<pValueCopy>` targets are written as [`NodeMap::set_integer`]
+    /// says: a boolean one is switched on or off, any other gets the
+    /// `<OnValue>` or `<OffValue>`.
     pub fn set_bool(
         &mut self,
         name: &str,
         value: bool,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
-        self.write_bool(name, value, io)?;
-        let node = self.get_bool_node(name)?;
-        let raw = if value {
-            node.on_value.unwrap_or(1)
-        } else {
-            node.off_value.unwrap_or(0)
-        };
-        self.write_integer_copies(name, raw, io)
+        self.write_bool(name, value, io, &mut HashSet::new())
     }
 
     fn write_bool(
@@ -1586,24 +1722,39 @@ impl NodeMap {
         name: &str,
         value: bool,
         io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
     ) -> Result<(), GenApiError> {
         let node = self.get_bool_node(name)?;
         self.ensure_writable_now(name, &node.access, io)?;
+        let raw = if value {
+            node.on_value.unwrap_or(1)
+        } else {
+            node.off_value.unwrap_or(0)
+        };
+        let written = Written::Flag { on: value, raw };
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.store_bool(name, value, raw, io, stack)
+        })
+    }
+
+    /// Write a boolean itself, its checks passed and its copies apart: `raw`
+    /// is its `<OnValue>` or `<OffValue>`.
+    fn store_bool(
+        &mut self,
+        name: &str,
+        value: bool,
+        raw: i64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        let node = self.get_bool_node(name)?;
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            let on = node.on_value.unwrap_or(1);
-            let off = node.off_value.unwrap_or(0);
-            let raw = if value { on } else { off };
-            return self.set_integer(&pv, raw, io);
+            return self.write_integer(&pv, raw, io, stack);
         }
         // A floating boolean has no register: the value lives here, as a
         // floating integer's does (GenICam Standard v2.1.1 §2.8.5).
         if node.addressing.is_none() && node.value.is_some() {
-            let raw = if value {
-                node.on_value.unwrap_or(1)
-            } else {
-                node.off_value.unwrap_or(0)
-            };
             debug!(node = %name, raw, value, "write floating boolean");
             node.floating.replace(Some(raw));
             self.invalidate_dependents(name);
@@ -2756,6 +2907,16 @@ impl NodeMap {
         value: f64,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
+        self.write_converter(name, value, io, &mut HashSet::new())
+    }
+
+    fn write_converter(
+        &mut self,
+        name: &str,
+        value: f64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         // A converter can carry its own `pIsAvailable` or `pIsLocked`; the
         // node it writes through is checked again when the write reaches it.
         self.ensure_writable_now(name, &AccessMode::RW, io)?;
@@ -2769,9 +2930,12 @@ impl NodeMap {
             eval_mode(node.output),
             io,
         )?;
-        self.write_converter_raw(&p_value, raw, io)?;
-        self.invalidate_dependents(name);
-        Ok(())
+        let written = Written::Number(SkValue::Float(value));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.write_number(&p_value, raw, io, stack)?;
+            map.invalidate_dependents(name);
+            Ok(())
+        })
     }
 
     /// Write an IntConverter feature value through its `<FormulaTo>`.
@@ -2780,6 +2944,16 @@ impl NodeMap {
         name: &str,
         value: i64,
         io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        self.write_int_converter(name, value, io, &mut HashSet::new())
+    }
+
+    fn write_int_converter(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
     ) -> Result<(), GenApiError> {
         // A converter can carry its own `pIsAvailable` or `pIsLocked`; the
         // node it writes through is checked again when the write reaches it.
@@ -2794,9 +2968,12 @@ impl NodeMap {
             EvalMode::Integer,
             io,
         )?;
-        self.write_converter_raw(&p_value, raw, io)?;
-        self.invalidate_dependents(name);
-        Ok(())
+        let written = Written::Number(SkValue::Int(value));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.write_number(&p_value, raw, io, stack)?;
+            map.invalidate_dependents(name);
+            Ok(())
+        })
     }
 
     /// Evaluate a converter's `<FormulaTo>` to the raw value to write.
@@ -2824,20 +3001,6 @@ impl NodeMap {
         }
         let raw = self.eval_formula(name, ast_to, vars_to, &overrides, mode, io, &mut stack)?;
         Ok((p_value.to_string(), raw))
-    }
-
-    fn write_converter_raw(
-        &mut self,
-        p_value: &str,
-        raw: SkValue,
-        io: &dyn RegisterIo,
-    ) -> Result<(), GenApiError> {
-        match self.nodes.get(p_value) {
-            Some(Node::Float(_)) => self.set_float(p_value, raw.as_f64(), io),
-            Some(Node::Boolean(_)) => self.set_bool(p_value, raw.is_truthy(), io),
-            Some(_) => self.set_integer(p_value, sk_to_i64(p_value, raw)?, io),
-            None => Err(GenApiError::NodeNotFound(p_value.to_string())),
-        }
     }
 
     /// Read a String feature value using the provided transport.

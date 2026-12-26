@@ -13,9 +13,17 @@ release opens with what to read before upgrading.
 ### Fixed
 
 - **A write to a node with `<pValueCopy>` targets reaches them.** `set_integer`,
-  `set_float`, `set_enum` and `set_bool` write the value to each target, in
-  declaration order, after the node itself (GenICam Standard v2.1.1 §2.8.5).
-  `NodeMeta` gains `value_copies`.
+  `set_float`, `set_enum` and `set_bool` write the `<pValue>` and each target in
+  the order the document gives them (GenICam Standard v2.1.1 §2.8.5), a target
+  taking the value as its own kind. The first write that fails ends the
+  sequence, and copies that lead back to a node being written are an error.
+  `NodeMap::invalidated_by` includes the targets. `NodeMeta` gains
+  `value_copies` and `copies_before_value` ([#261]).
+- **A `<Converter>` or `<IntConverter>` whose `<pValue>` is an `<Enumeration>`
+  or a `<Converter>` can be written.** The write failed with a type error; an
+  enumeration now takes the entry with the converted value ([#261]).
+
+[#261]: https://github.com/VitalyVorobyev/viva-genicam/pull/261
 
 ## Releases
 

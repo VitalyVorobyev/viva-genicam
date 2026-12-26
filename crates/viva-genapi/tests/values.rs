@@ -1289,3 +1289,53 @@ fn an_embedded_intswissknife_is_an_address_term() {
     );
     assert!(nodemap.skipped().is_empty(), "{:?}", nodemap.skipped());
 }
+
+// ── Availability through <pValue> ───────────────────────────────────────────
+
+/// A feature over a register the device reports unavailable, such as
+/// `DeviceVendorName` over its register: the predicates sit on the register, the feature declares
+/// none. A node's access combines with that of the node it takes its value
+/// from, so the feature is unavailable too.
+const CHAINED_AVAILABILITY_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Inq0"><Value>0</Value></Integer>
+  <Integer Name="Inq1"><Value>1</Value></Integer>
+  <Integer Name="Level"><pValue>LevelReg</pValue></Integer>
+  <IntReg Name="LevelReg">
+    <pIsImplemented>Impl</pIsImplemented><pIsAvailable>Avail</pIsAvailable>
+    <Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess>
+  </IntReg>
+  <Integer Name="Impl"><pValue>ImplReg</pValue></Integer>
+  <Integer Name="Avail"><pValue>AvailReg</pValue></Integer>
+  <IntReg Name="ImplReg"><Address>0x800</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="AvailReg"><Address>0x804</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn a_feature_over_an_unavailable_register_is_unavailable() {
+    let mut nodemap = nodemap(CHAINED_AVAILABILITY_XML);
+    let io = MemIo::default();
+
+    // Not implemented: the register's `pIsImplemented` reads 0.
+    assert!(!nodemap.is_implemented("Level", &io).unwrap());
+    assert!(!nodemap.is_available("Level", &io).unwrap());
+
+    // Implemented, not available.
+    io.device_sets(0x800, &1u32.to_le_bytes());
+    assert!(nodemap.is_implemented("Level", &io).unwrap());
+    assert!(!nodemap.is_available("Level", &io).unwrap());
+    let state = nodemap.feature_state("Level", &io).expect("state");
+    assert!(state.is_implemented && !state.is_available);
+    assert!(matches!(
+        nodemap.set_integer("Level", 5, &io),
+        Err(GenApiError::Unavailable(_))
+    ));
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+
+    // Available.
+    io.device_sets(0x804, &1u32.to_le_bytes());
+    assert!(nodemap.is_available("Level", &io).unwrap());
+    nodemap.set_integer("Level", 5, &io).expect("write");
+    assert_eq!(io.writes_to(0x100), vec![5u32.to_le_bytes().to_vec()]);
+}

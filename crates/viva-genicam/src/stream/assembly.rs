@@ -19,7 +19,8 @@
 //!   an image has pixels there ([`BlockInFlight::last_needed`]).
 //! - **Inactivity timeout.** A block closes incomplete when nothing has arrived
 //!   for it for the block timeout (default [`DEFAULT_BLOCK_TIMEOUT`]), counted
-//!   from its **last** packet — a slow transfer with small gaps completes.
+//!   from its **last** packet — a slow transfer with small gaps completes. A
+//!   camera's final refusal to send a packet again does not count as one.
 //! - **Stride.** A data packet carries `packet_size − 20 − 8 − header` bytes,
 //!   with the header length (8, or 20 with extended ids) read from each packet.
 //! - **Buffer.** Allocated once, at `PayloadSize` when the stream knows it,
@@ -237,6 +238,7 @@ struct BlockInFlight {
     extended_ids: bool,
     /// Gaps to ask for, when resend is on and the block is assembled.
     resend: Option<ResendState>,
+    first_packet: Instant,
     last_packet: Instant,
     leader: Option<LeaderInfo>,
     leader_payload_type: Option<u16>,
@@ -258,6 +260,12 @@ struct BlockInFlight {
     /// The size the buffer was given before any packet arrived: `PayloadSize`
     /// or the leader's geometry, whichever is larger; 0 when neither is known.
     planned: usize,
+    /// How many bytes the block carries, by its leader's geometry for a plain
+    /// image, else by `PayloadSize`; 0 when neither is known.
+    announced: usize,
+    /// The camera has restarted its acquisition since, so this block may never
+    /// have been sent whole.
+    before_restart: bool,
     /// End of the furthest byte written.
     extent: usize,
     /// Data packets received, indexed by packet id − 1.
@@ -347,6 +355,50 @@ impl BlockInFlight {
         };
         let stride = payload_stride(config.packet_size, header_len);
         self.image_packets = image_packets(leader, lines, stride, config).unwrap_or(0);
+    }
+
+    /// The trailer's packet id, once the block seems to have been sent whole
+    /// and its trailer has not come: its last data packet is in, a newer block
+    /// has started (`newest` is its id), or the camera has stopped sending.
+    fn lost_trailer(
+        &self,
+        newest: u64,
+        now: Instant,
+        stride: usize,
+        config: &AssemblyConfig,
+    ) -> Option<u32> {
+        if self.trailer.is_some() || self.before_restart {
+            return None;
+        }
+        // A short packet ends the data (SR-36). Without one, only the announced
+        // size tells where that is, and not if more than that has come.
+        let data_packets = match self.short_packet {
+            Some((id, ..)) => id,
+            None if self.announced == 0 => return None,
+            None => u32::try_from(self.announced.div_ceil(stride)).ok()?,
+        };
+        if self.highest_payload_id > data_packets {
+            return None;
+        }
+        let delay = config.resend.delay;
+        let quiet = if self.block_id != newest || self.highest_payload_id == data_packets {
+            // Blocks may arrive interleaved, so an older one must be quiet too.
+            delay
+        } else if self.any_payload {
+            // Half the timeout leaves time to ask again.
+            delay.max(config.block_timeout / 2)
+        } else {
+            // After a leader alone the data may still be far off (see `poll`).
+            return None;
+        };
+        if now.saturating_duration_since(self.last_packet) < quiet {
+            return None;
+        }
+        let next = data_packets.checked_add(1)?;
+        // The data may end with an empty packet, and the trailer then follows
+        // that one (SR-35).
+        let ends_empty = self.empty.is_some_and(|e| e.id == next);
+        next.checked_add(u32::from(ends_empty))
     }
 }
 
@@ -503,7 +555,11 @@ impl Assembler {
         if let Ok(header) = parse_header(datagram)
             && let Some(answer) = resend_answer(header.status)
         {
-            self.touch(header.block_id, now);
+            // A final refusal brings nothing, so it does not keep the block open:
+            // complete frames behind it would wait.
+            if answer.is_none() {
+                self.touch(header.block_id, now);
+            }
             self.stats.record_ignored_packet(IgnoredPacket::ErrorStatus);
             if let Some(index) = self.on_resend_answer(&header, answer) {
                 // The refused packet may be all the block waited for.
@@ -634,6 +690,23 @@ impl Assembler {
         Some(index)
     }
 
+    /// Whether the newest block has only just begun, so that a request for an
+    /// older one waits.
+    ///
+    /// One that reached a BFS-PGE-120S4M within half a millisecond of a leader
+    /// made it leave out that block's first packet, and at times send the wrong
+    /// pixels for the rest of the block. The wait is as long as a gap's, but no
+    /// more than half the time between the last two blocks: at a high frame
+    /// rate a block is never old, and nothing would be asked for.
+    fn newest_is_starting(&self, now: Instant) -> bool {
+        let mut newest_first = self.in_flight.iter().rev().map(|block| block.first_packet);
+        let (Some(newest), Some(before)) = (newest_first.next(), newest_first.next()) else {
+            return false;
+        };
+        let apart = newest.saturating_duration_since(before);
+        now.saturating_duration_since(newest) < self.config.resend.delay.min(apart / 2)
+    }
+
     /// Append the resend requests due at `now`, in block order.
     pub(crate) fn resend_due(&mut self, now: Instant, out: &mut Vec<ResendRequest>) {
         let config = self.config.resend;
@@ -641,27 +714,36 @@ impl Assembler {
             return;
         }
         let packet_size = self.config.packet_size;
+        let newest = self.in_flight.back().map_or(0, |block| block.block_id);
+        let starting = self.newest_is_starting(now);
         for block in self.in_flight.iter_mut() {
-            if block.resolved.is_some() {
+            if block.resolved.is_some() || (starting && block.block_id != newest) {
                 continue;
             }
             let last_data_packet = block.last_data_packet();
-            let Some(resend) = block.resend.as_mut() else {
-                continue;
-            };
             let header_len = if block.extended_ids {
                 GVSP_EXTENDED_HEADER_SIZE
             } else {
                 GVSP_HEADER_SIZE
             };
             let stride = payload_stride(packet_size, header_len).max(1);
+            let lost_trailer = block.lost_trailer(newest, now, stride, &self.config);
+            let Some(resend) = block.resend.as_mut() else {
+                continue;
+            };
             // Leader, data packets and trailer: from the trailer once it has
             // come, else from the buffer, else from what has been seen.
-            let packets = match last_data_packet {
+            let mut packets = match last_data_packet {
                 Some(last) => u64::from(last) + 2,
                 None if !block.buffer.is_empty() => block.buffer.len().div_ceil(stride) as u64 + 2,
                 None => u64::from(resend.frontier()) + 1,
             };
+            if let Some(trailer) = lost_trailer {
+                // Ids 0 to the trailer's: a stale `PayloadSize` can make the buffer
+                // larger than the block.
+                packets = packets.min(u64::from(trailer)) + 1;
+                resend.sent_through(trailer, now, config.allowed(packets));
+            }
             let done = resend.due(
                 now,
                 &config,
@@ -773,6 +855,9 @@ impl Assembler {
                     "block ids restarted"
                 );
                 self.last_block_id = Some(header.block_id);
+                for block in &mut self.in_flight {
+                    block.before_restart = true;
+                }
             }
             Order::Unordered => {
                 if header.block_id != 0 || header.extended_ids {
@@ -801,6 +886,7 @@ impl Assembler {
             block_id: header.block_id,
             extended_ids: header.extended_ids,
             resend: self.config.resend.enabled.then(ResendState::default),
+            first_packet: now,
             last_packet: now,
             leader: None,
             leader_payload_type: None,
@@ -810,6 +896,8 @@ impl Assembler {
             height_known: false,
             empty: None,
             planned: buffer.len(),
+            announced: self.config.payload_size.unwrap_or(0),
+            before_restart: false,
             buffer,
             extent: 0,
             bitmap,
@@ -865,7 +953,15 @@ impl Assembler {
         });
         // `PayloadSize` normally covers the geometry; a stale one read before
         // a ROI or format change does not, and the leader wins.
-        let estimate = geometry_size(&image).min(ESTIMATE_CAP);
+        let size = geometry_size(&image);
+        // Chunks come on top of the geometry, and only `PayloadSize` counts them.
+        if !has_extended_chunks(leader.payload_type) {
+            block.announced = size;
+        } else if block.announced < size {
+            // A stale one, read before the image grew.
+            block.announced = 0;
+        }
+        let estimate = size.min(ESTIMATE_CAP);
         self.largest_estimate = self.largest_estimate.max(estimate);
         block.planned = block.planned.max(estimate);
         if block.buffer.len() < estimate {
@@ -1143,6 +1239,13 @@ impl Assembler {
                 .count() as u64;
             let leader = u64::from(block.leader_payload_type.is_none());
             self.stats.record_missing_packets(holes + 1 + leader);
+            if block
+                .resend
+                .as_ref()
+                .is_some_and(ResendState::lost_to_the_budget)
+            {
+                self.stats.record_resend_budget_spent();
+            }
             FrameStatus::TrailerMissing
         };
         debug!(
@@ -2834,6 +2937,597 @@ mod tests {
             (snap.packets_ignored_malformed, snap.packets_size_mismatch),
             (1, 0)
         );
+    }
+
+    /// Block `id`, of 40 packets, without its last `lost` ones (the trailer is
+    /// one), and those packets. Ten may be asked for.
+    fn without_end(id: u64, lost: usize) -> (Vec<Datagram>, Vec<Datagram>) {
+        let mut sent = block_datagrams(&spec(id, 64, 320), &image(20_480, id as u32));
+        let end = sent.split_off(sent.len() - lost);
+        (sent, end)
+    }
+
+    /// The leader of block `id`, which shows that the block before was sent.
+    fn next_leader(id: u64) -> Vec<Datagram> {
+        block_datagrams(&spec(id, 64, 32), &image(2048, 6))[..1].to_vec()
+    }
+
+    /// The ranges asked for from `at` to 6 ms later: long enough for a gap to
+    /// age, too short for a retry.
+    fn asked_from(asm: &mut Assembler, at: Instant) -> Vec<(u64, u32, u32)> {
+        [0, 3, 6]
+            .into_iter()
+            .flat_map(|ms| due(asm, at + ms * MS))
+            .map(|r| (r.block_id, r.first, r.last))
+            .collect()
+    }
+
+    /// Nothing in a block says that its end is missing; the next block's
+    /// leader does. The lost packets, the trailer among them, go out as one
+    /// request once that block is 2 ms old, and the block completes whole when
+    /// they come.
+    #[test]
+    fn a_lost_end_is_asked_for_once_a_newer_block_starts() {
+        for lost in [2, 3] {
+            let (mut asm, stats) = resend_assembler();
+            let (sent, end) = without_end(5, lost);
+            let t0 = Instant::now();
+            assert!(feed(&mut asm, &sent, t0).is_empty());
+            assert!(due(&mut asm, t0 + 10 * MS).is_empty(), "nothing newer yet");
+            assert!(feed(&mut asm, &next_leader(6), t0 + 10 * MS).is_empty());
+            assert!(due(&mut asm, t0 + 11 * MS).is_empty(), "just starting");
+            assert_eq!(
+                due(&mut asm, t0 + 12 * MS),
+                vec![ResendRequest {
+                    block_id: 5,
+                    first: end[0].packet_id,
+                    last: end[lost - 1].packet_id,
+                    extended_ids: false
+                }]
+            );
+            let out = feed(&mut asm, &end, t0 + 15 * MS);
+            assert_eq!((out[0].block_id, out[0].status), (5, FrameStatus::Complete));
+            assert_eq!(out[0].payload.len(), 20_480);
+            let snap = stats.snapshot();
+            let lost = lost as u64;
+            assert_eq!((snap.resend_requested, snap.resend_recovered), (lost, lost));
+        }
+    }
+
+    /// The trailer follows the last data packet at once, so a block that has that
+    /// one, short or not, does not wait for a newer block to miss its trailer.
+    #[test]
+    fn a_lost_trailer_is_asked_for_soon_after_the_last_data_packet() {
+        for (width, height) in [(64, 320), (54, 400)] {
+            let (mut asm, _) = resend_assembler();
+            let bytes = image((width * height) as usize, 5);
+            let sent = block_datagrams(&spec(5, width, height), &bytes);
+            let (sent, trailer) = sent.split_at(sent.len() - 1);
+            let id = trailer[0].packet_id;
+            let t0 = Instant::now();
+            assert!(feed(&mut asm, sent, t0).is_empty());
+            assert!(due(&mut asm, t0 + MS).is_empty(), "it may be on its way");
+            assert_eq!(asked_from(&mut asm, t0 + 2 * MS), vec![(5, id, id)]);
+            let out = feed(&mut asm, trailer, t0 + 5 * MS);
+            assert_eq!(out[0].status, FrameStatus::Complete);
+            assert!(out[0].payload.as_ref() == bytes);
+        }
+    }
+
+    /// A camera that is starting a block is left alone. A request for an older
+    /// one, the first or a repeated one, waits until the new block is as old as
+    /// a gap must be.
+    #[test]
+    fn a_request_for_an_older_block_waits_while_a_new_one_starts() {
+        let (mut asm, _) = resend_assembler();
+        let sent = block_datagrams(&spec(5, 64, 320), &image(20_480, 5));
+        let t0 = Instant::now();
+        feed(&mut asm, &[&sent[..3], &sent[4..]].concat(), t0);
+        for (id, starts, waits, asks) in [(6, 10, 11, 12), (7, 31, 32, 33)] {
+            let new = block_datagrams(&spec(id, 64, 32), &image(2048, 6));
+            feed(&mut asm, &new[..1], t0 + starts * MS);
+            feed(&mut asm, &new[1..2], t0 + waits * MS);
+            assert!(
+                due(&mut asm, t0 + waits * MS).is_empty(),
+                "block {id} starts"
+            );
+            let asked = due(&mut asm, t0 + asks * MS);
+            let ranges: Vec<_> = asked
+                .iter()
+                .map(|r| (r.block_id, r.first, r.last))
+                .collect();
+            assert_eq!(ranges, vec![(5, 3, 3)], "block {id} is under way");
+        }
+    }
+
+    /// Blocks can follow each other faster than a gap ages, and then there is
+    /// always a new one. A request waits for half the time between two of them,
+    /// and goes out before its own block is closed to make room.
+    #[test]
+    fn a_packet_is_asked_for_while_blocks_follow_fast() {
+        // Microseconds between two blocks. The gap is due after 2000, when the
+        // newest block began at 1500, or at 1800.
+        for apart in [1500, 900] {
+            let (mut asm, _) = resend_assembler();
+            let t0 = Instant::now();
+            let mut asked = Vec::new();
+            for n in 0..4 {
+                let sent = block_datagrams(&spec(5 + n, 64, 320), &image(20_480, 5));
+                let lost = if n == 0 { 3..4 } else { 0..0 };
+                let starts = t0 + Duration::from_micros(n * apart);
+                feed(&mut asm, &sent[..lost.start], starts);
+                feed(&mut asm, &sent[lost.end..], starts);
+                for us in (n * apart..(n + 1) * apart).step_by(100) {
+                    let requests = due(&mut asm, t0 + Duration::from_micros(us));
+                    asked.extend(requests.iter().map(|r| (r.block_id, r.first, r.last, us)));
+                }
+            }
+            assert_eq!(asked, vec![(5, 3, 3, 2300)], "blocks {apart} us apart");
+        }
+    }
+
+    /// A request that waited for a new block to get going does not put off the
+    /// next ones: with blocks 20.6 ms apart, the third would come after its
+    /// block is closed to make room.
+    #[test]
+    fn a_request_that_waited_does_not_put_off_the_next() {
+        let (mut asm, _) = resend_assembler();
+        let us = Duration::from_micros;
+        let t0 = Instant::now();
+        let block = |id| block_datagrams(&spec(id, 64, 320), &image(20_480, 5));
+        // Packet 12 of block 5 is missing from 18.9 ms on, and due at 20.9: block
+        // 6 has then just begun.
+        let sent = block(5);
+        feed(&mut asm, &sent[..12], t0);
+        let mut asked = Vec::new();
+        for now in (0..61_800).step_by(100) {
+            match now {
+                18_900 => drop(feed(&mut asm, &sent[13..], t0 + us(now))),
+                20_600 => drop(feed(&mut asm, &block(6), t0 + us(now))),
+                41_200 => drop(feed(&mut asm, &block(7), t0 + us(now))),
+                _ => {}
+            }
+            asked.extend(due(&mut asm, t0 + us(now)).iter().map(|r| (r.first, now)));
+        }
+        assert_eq!(asked, vec![(12, 22_600), (12, 40_900), (12, 60_900)]);
+    }
+
+    /// The last block before a pause has no newer one after it: half the block
+    /// timeout without a packet stands in, which leaves time to ask again.
+    #[test]
+    fn a_lost_end_with_nothing_after_it_is_asked_for_after_a_silence() {
+        for timeout in [DEFAULT_BLOCK_TIMEOUT, 3 * DEFAULT_BLOCK_TIMEOUT] {
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.block_timeout = timeout;
+            asm.set_config(config);
+            let (sent, end) = without_end(5, 2);
+            let t0 = Instant::now();
+            assert!(feed(&mut asm, &sent, t0).is_empty());
+            let silent = t0 + timeout / 2;
+            assert_eq!(asked_from(&mut asm, silent - 7 * MS), vec![]);
+            for retry in 0..3 {
+                let at = silent + retry * 20 * MS;
+                assert_eq!(due(&mut asm, at).len(), 1, "request {retry}");
+                assert!(poll(&mut asm, at).is_empty(), "still open");
+            }
+            let out = feed(&mut asm, &end, silent + 43 * MS);
+            assert_eq!(out[0].status, FrameStatus::Complete);
+        }
+    }
+
+    /// The end of a plain image follows from its leader, also where
+    /// `PayloadSize` is a stale, larger one. Chunks come after the image, so
+    /// there `PayloadSize` is what counts them, as it does for chunk data and
+    /// where the leader is lost too. An image that fills its last packet, and
+    /// one with extended ids, whose packets carry less, end right too.
+    #[test]
+    fn the_end_is_where_the_leader_or_payload_size_says() {
+        for (payload_type, width, height, bytes, extended_ids, leader) in [
+            (0x0001, 64, 320, 20_480, false, true),
+            (0x4001, 64, 320, 24_576, false, true),
+            (0x4001, 64, 384, 24_576, false, true),
+            (0x0005, 64, 320, 24_576, false, true),
+            (0x0004, 0, 0, 24_576, false, true),
+            (0x0001, 64, 384, 24_576, false, false),
+            (0x0001, 54, 400, 21_600, false, true),
+            (0x0001, 64, 320, 20_480, true, true),
+        ] {
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.payload_size = Some(24_576);
+            asm.set_config(config);
+            let block = BlockSpec {
+                payload_type,
+                extended_ids,
+                ..spec(5, width, height)
+            };
+            let sent = block_datagrams(&block, &image(bytes, 5));
+            let trailer = sent[sent.len() - 1].packet_id;
+            let first = usize::from(!leader);
+            let t0 = Instant::now();
+            feed(&mut asm, &sent[first..sent.len() - 3], t0);
+            feed(&mut asm, &next_leader(6), t0);
+            let asked = asked_from(&mut asm, t0);
+            assert!(
+                asked.contains(&(5, trailer - 2, trailer)),
+                "{payload_type:#06x}: {asked:?}"
+            );
+            assert_eq!(asked.len(), 1 + first);
+        }
+    }
+
+    /// Where a block ends is not guessed at: not for chunk data without
+    /// `PayloadSize`, which says nowhere how long it is, and not once more has
+    /// come than the leader announced, with the short last packet lost as well.
+    #[test]
+    fn an_end_that_is_not_known_is_not_asked_for() {
+        let chunk_data = block_datagrams(&BlockSpec::chunk_data(5, PACKET_SIZE), &image(2048, 5));
+        let longer = block_datagrams(&spec(5, 32, 16), &image(20_480, 5));
+        for sent in [&chunk_data[..1], &longer[..longer.len() - 2]] {
+            let (mut asm, _) = resend_assembler();
+            let t0 = Instant::now();
+            feed(&mut asm, sent, t0);
+            feed(&mut asm, &next_leader(6), t0);
+            assert_eq!(asked_from(&mut asm, t0), vec![]);
+        }
+    }
+
+    /// A short packet ends the data (SR-36), so the trailer is the packet after
+    /// it, however much more the leader or `PayloadSize` announced.
+    #[test]
+    fn the_trailer_after_a_short_packet_is_asked_for() {
+        let mut fewer_lines = spec(1, 64, 320);
+        fewer_lines.size_y = 160;
+        // The block of a LUCID TRT009S-E: 824 bytes under a Size Y of 64,000.
+        let mut evt = spec(1, 1, 64_000);
+        (evt.extended_ids, evt.size_y, evt.pixel_format) = (true, 824, 0x8110_0E30);
+        for (block, len) in [
+            (&fewer_lines, 64 * 160),
+            (&evt, 824),
+            (&BlockSpec::chunk_data(1, PACKET_SIZE), 2048),
+        ] {
+            let (mut asm, _) = resend_assembler();
+            let sent = block_datagrams(block, &image(len, 1));
+            let trailer = sent[sent.len() - 1].packet_id;
+            let t0 = Instant::now();
+            feed(&mut asm, &sent[..sent.len() - 1], t0);
+            feed(&mut asm, &next_leader(2), t0);
+            assert_eq!(asked_from(&mut asm, t0), vec![(1, trailer, trailer)]);
+        }
+    }
+
+    /// A frame can be shorter than its leader says and fill its last packet.
+    /// Its trailer comes, the packets beyond it are refused, and it is whole.
+    #[test]
+    fn the_end_of_a_frame_shorter_than_announced_completes_it() {
+        for refused_first in [false, true] {
+            let (mut asm, stats) = resend_assembler();
+            let mut block = spec(5, 54, 400);
+            block.size_y = 370;
+            let img = image(54 * 370, 5);
+            let sent = block_datagrams(&block, &img);
+            let (sent, trailer) = sent.split_at(38);
+            let t0 = Instant::now();
+            feed(&mut asm, sent, t0);
+            feed(&mut asm, &next_leader(6), t0);
+            assert_eq!(asked_from(&mut asm, t0), vec![(5, 38, 41)]);
+            let mut answers = trailer.to_vec();
+            answers.extend((39..=41).map(|id| refusal(0x800C, 5, id)));
+            answers.rotate_left(usize::from(refused_first));
+            let out = feed(&mut asm, &answers, t0 + 7 * MS);
+            assert_eq!(out[0].status, FrameStatus::Complete);
+            assert!(out[0].payload.as_ref() == img);
+            let snap = stats.snapshot();
+            assert_eq!((snap.resend_requested, snap.resend_recovered), (4, 1));
+        }
+    }
+
+    /// A refused end is not asked for again, and it does not keep the block open:
+    /// a complete frame behind it waits no longer than without the request.
+    #[test]
+    fn a_refused_end_does_not_hold_the_next_frame_longer() {
+        for status in REFUSALS {
+            let (mut asm, _) = resend_assembler();
+            let (sent, end) = without_end(5, 1);
+            let whole = block_datagrams(&spec(6, 64, 32), &image(2048, 6));
+            let t0 = Instant::now();
+            feed(&mut asm, &sent, t0);
+            let next = t0 + 60 * MS;
+            assert!(feed(&mut asm, &whole, next).is_empty());
+            assert_eq!(due(&mut asm, next + 2 * MS).len(), 1);
+            let refused = refusal(status, 5, end[0].packet_id as u8);
+            assert!(feed(&mut asm, &[refused], next + 3 * MS).is_empty());
+            assert_eq!(asked_from(&mut asm, next + 23 * MS), vec![]);
+            let out = poll(&mut asm, t0 + DEFAULT_BLOCK_TIMEOUT);
+            let left: Vec<_> = out.iter().map(|b| (b.block_id, b.status)).collect();
+            let (lost, whole) = (FrameStatus::TrailerMissing, FrameStatus::Complete);
+            assert_eq!(left, [(5, lost), (6, whole)], "{status:#06x}");
+        }
+    }
+
+    /// With chunks, a block may be shorter than `PayloadSize`. Its trailer says
+    /// so, and nothing beyond it is asked for.
+    #[test]
+    fn nothing_beyond_a_trailer_is_asked_for() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(27_000);
+        asm.set_config(config);
+        let block = BlockSpec {
+            payload_type: 0x4001,
+            ..spec(5, 64, 320)
+        };
+        let sent = block_datagrams(&block, &image(24_576, 5));
+        let t0 = Instant::now();
+        feed(&mut asm, &[&sent[..3], &sent[4..]].concat(), t0);
+        feed(&mut asm, &next_leader(6), t0);
+        assert_eq!(asked_from(&mut asm, t0), vec![(5, 3, 3)]);
+    }
+
+    /// An empty data packet is no arrival, so it is asked for again with what
+    /// was lost after it. Right after the last pixels it ends the block, and the
+    /// trailer comes one packet later than the image's size says (SR-35).
+    #[test]
+    fn an_end_lost_after_an_empty_packet_is_asked_for() {
+        // Two full packets, and 40.
+        let (small, large) = (spec(5, 54, 20), spec(5, 54, 400));
+        for (block, ends_empty, empty, lost) in [
+            (&small, true, 3, 3),
+            (&large, true, 41, 41),
+            // In the place of the last pixels (#255), and of earlier ones.
+            (&large, false, 40, 40),
+            (&large, false, 38, 38),
+            // Beyond the end: this one says nothing.
+            (&large, false, 45, 41),
+        ] {
+            let img = image(54 * block.height as usize, 5);
+            let sent = if ends_empty {
+                with_empty_end(block, &img)
+            } else {
+                block_datagrams(block, &img)
+            };
+            let trailer = sent[sent.len() - 1].packet_id;
+            let (mut asm, _) = resend_assembler();
+            let t0 = Instant::now();
+            feed(&mut asm, &sent[..lost], t0);
+            feed(&mut asm, &[emptied(&sent[1], empty)], t0);
+            feed(&mut asm, &next_leader(6), t0);
+            let asked = asked_from(&mut asm, t0);
+            assert_eq!(asked, vec![(5, lost as u32, trailer)], "empty {empty}");
+            let out = feed(&mut asm, &sent[lost..], t0 + 7 * MS);
+            assert_eq!(out[0].status, FrameStatus::Complete, "empty {empty}");
+            assert!(out[0].payload.as_ref() == img, "empty {empty}");
+        }
+    }
+
+    /// An end that the budget does not cover is not asked for, and then the
+    /// budget is still there for a hole. A hole counts too: one that waits for
+    /// its request, one that was asked for, and one about to be asked for
+    /// again. The budget is a quarter of the block, ten of its 40 packets, also
+    /// where a stale `PayloadSize` is larger.
+    #[test]
+    fn an_end_beyond_the_budget_is_not_asked_for() {
+        for (lost, hole, next_at, asked) in [
+            (10, None, 7, vec![(5, 30, 39)]),
+            (11, None, 7, vec![]),
+            (9, Some(20), 0, vec![(5, 20, 20), (5, 31, 39)]),
+            (10, Some(20), 0, vec![(5, 20, 20)]),
+            (9, Some(20), 7, vec![(5, 31, 39)]),
+            (10, Some(20), 7, vec![]),
+            (9, Some(20), 23, vec![(5, 20, 20)]),
+        ] {
+            for payload_size in [None, Some(4 * 20_480)] {
+                let (mut asm, stats) = resend_assembler();
+                let mut config = asm.config();
+                config.payload_size = payload_size;
+                asm.set_config(config);
+                let (mut sent, _) = without_end(5, lost);
+                if let Some(id) = hole {
+                    sent.remove(id);
+                }
+                let t0 = Instant::now();
+                feed(&mut asm, &sent, t0);
+                if next_at > 0 {
+                    asked_from(&mut asm, t0);
+                }
+                let next_at = t0 + next_at * MS;
+                feed(&mut asm, &next_leader(6), next_at);
+                let mut got = asked_from(&mut asm, next_at);
+                got.sort_unstable();
+                assert_eq!(got, asked, "{lost} lost, {hole:?}, {payload_size:?}");
+                assert_eq!(stats.snapshot().resend_budget_spent, 0);
+                // Asking for as many as that again is beyond the budget too.
+                if got == [(5, 30, 39)] {
+                    assert_eq!(asked_from(&mut asm, next_at + 23 * MS), vec![]);
+                }
+            }
+        }
+    }
+
+    /// A frame that lost more than the budget covers counts once as lost to it:
+    /// in the middle, at the end, or both.
+    #[test]
+    fn a_frame_lost_to_the_budget_is_counted_wherever_it_was_hit() {
+        for lost in [(10..21, 0..0), (29..40, 0..0), (10..21, 36..40)] {
+            let (mut asm, stats) = resend_assembler();
+            let mut sent = block_datagrams(&spec(5, 64, 320), &image(20_480, 5));
+            sent.retain(|d| !lost.0.contains(&d.packet_id) && !lost.1.contains(&d.packet_id));
+            let t0 = Instant::now();
+            feed(&mut asm, &sent, t0);
+            for ms in 0..=100 {
+                poll(&mut asm, t0 + ms * MS);
+                assert!(due(&mut asm, t0 + ms * MS).is_empty());
+            }
+            assert_eq!(asm.in_flight(), 0);
+            assert_eq!(stats.snapshot().resend_budget_spent, 1, "{lost:?}");
+        }
+    }
+
+    /// A trailer that the next block's leader only overtook is not asked for.
+    #[test]
+    fn an_overtaken_trailer_is_not_asked_for() {
+        let (mut asm, stats) = resend_assembler();
+        let (sent, end) = without_end(5, 1);
+        let t0 = Instant::now();
+        feed(&mut asm, &sent, t0);
+        feed(&mut asm, &next_leader(6), t0);
+        assert!(due(&mut asm, t0).is_empty());
+        let out = feed(&mut asm, &end, t0 + MS);
+        assert_eq!(out[0].status, FrameStatus::Complete);
+        assert!(due(&mut asm, t0 + 10 * MS).is_empty());
+        assert_eq!(stats.snapshot().resend_requested, 0);
+    }
+
+    /// Blocks may arrive interleaved: while packets of the older one still
+    /// come, its end is on its way, not lost.
+    #[test]
+    fn a_block_still_arriving_beside_a_newer_one_is_not_asked_for() {
+        let (mut asm, stats) = resend_assembler();
+        let (sent, end) = without_end(5, 6);
+        let t0 = Instant::now();
+        feed(&mut asm, &sent, t0);
+        feed(&mut asm, &next_leader(6), t0);
+        let mut out = Vec::new();
+        for (ms, packet) in (1..).zip(&end) {
+            assert!(due(&mut asm, t0 + ms * MS).is_empty());
+            out = feed(&mut asm, std::slice::from_ref(packet), t0 + ms * MS);
+        }
+        assert_eq!(out[0].status, FrameStatus::Complete);
+        assert_eq!(stats.snapshot().resend_requested, 0);
+    }
+
+    /// A newer block shows that the one before was sent whole, also where
+    /// 16-bit ids wrap. Ids that start again at 1 mean that the acquisition was
+    /// restarted, and the blocks before that say nothing, however many new
+    /// ones have started, and also when their leader comes late.
+    #[test]
+    fn the_end_of_a_block_before_a_restart_is_not_asked_for() {
+        for (id, next, late_leader, asked) in [
+            (5, vec![6], false, 1),
+            (65_535, vec![1], false, 1),
+            (5, vec![1], false, 0),
+            (300, vec![1, 2], false, 0),
+            (65_000, vec![1, 2], false, 0),
+            (65_000, vec![1, 2], true, 0),
+        ] {
+            let (mut asm, _) = resend_assembler();
+            let (mut sent, _) = without_end(id, 3);
+            let leader = sent.remove(0);
+            let t0 = Instant::now();
+            if !late_leader {
+                feed(&mut asm, std::slice::from_ref(&leader), t0);
+            }
+            feed(&mut asm, &sent, t0);
+            for &next in &next {
+                feed(&mut asm, &next_leader(next), t0);
+            }
+            if late_leader {
+                feed(&mut asm, &[leader], t0);
+            }
+            assert_eq!(asked_from(&mut asm, t0).len(), asked, "{id}, then {next:?}");
+            let silent = t0 + DEFAULT_BLOCK_TIMEOUT / 2;
+            assert_eq!(asked_from(&mut asm, silent).len(), asked, "{next:?}");
+        }
+    }
+
+    /// A stale `PayloadSize` can also be smaller than a block with chunks. It
+    /// says nothing about the block then, neither where it is smaller than the
+    /// image nor once more has come: the four packets missing here are more
+    /// than a quarter of what it announces, but less than a tenth of the block.
+    #[test]
+    fn a_block_longer_than_announced_keeps_its_budget() {
+        for (height, received) in [(320, 11), (80, 46)] {
+            let (mut asm, stats) = resend_assembler();
+            let mut config = asm.config();
+            config.payload_size = Some(5400);
+            asm.set_config(config);
+            let block = BlockSpec {
+                payload_type: 0x4001,
+                ..spec(5, 64, height)
+            };
+            let sent = block_datagrams(&block, &image(24_576, 5));
+            let t0 = Instant::now();
+            feed(&mut asm, &[&sent[..2], &sent[6..received]].concat(), t0);
+            feed(&mut asm, &next_leader(6), t0);
+            assert_eq!(asked_from(&mut asm, t0), vec![(5, 2, 5)], "64 x {height}");
+            assert_eq!(stats.snapshot().resend_budget_spent, 0);
+        }
+    }
+
+    /// Some cameras send a leader long before its data: that silence does not
+    /// mean the block was sent, whatever the budget allows.
+    #[test]
+    fn a_leader_alone_is_not_asked_for_its_block() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.resend.budget = 1.0;
+        asm.set_config(config);
+        let (sent, _) = without_end(5, 1);
+        let t0 = Instant::now();
+        feed(&mut asm, &sent[..1], t0);
+        let later = t0 + 10 * DEFAULT_BLOCK_TIMEOUT;
+        assert_eq!(asked_from(&mut asm, later), vec![]);
+    }
+
+    /// A camera that pauses in the middle of a block seems to have stopped
+    /// sending. The rest is more than the budget allows, so it is not asked
+    /// for, and the budget is there for a packet lost after the pause.
+    #[test]
+    fn a_pause_in_a_block_does_not_spend_its_budget() {
+        let (mut asm, stats) = resend_assembler();
+        let (sent, end) = without_end(5, 1);
+        let t0 = Instant::now();
+        feed(&mut asm, &sent[..3], t0);
+        assert_eq!(asked_from(&mut asm, t0 + 60 * MS), vec![]);
+        let resumed = t0 + 70 * MS;
+        feed(
+            &mut asm,
+            &[&sent[3..20], &sent[21..], &end[..]].concat(),
+            resumed,
+        );
+        assert_eq!(asked_from(&mut asm, resumed), vec![(5, 20, 20)]);
+        assert_eq!(stats.snapshot().resend_budget_spent, 0);
+    }
+
+    /// A block that pauses, goes on past its announced end and then loses its
+    /// trailer is not lost to the budget: all of its data came.
+    #[test]
+    fn a_pause_does_not_count_a_longer_block_as_lost_to_the_budget() {
+        let (mut asm, stats) = resend_assembler();
+        let mut sent = block_datagrams(&spec(5, 64, 320), &image(41 * 540, 5));
+        sent.pop();
+        let t0 = Instant::now();
+        feed(&mut asm, &sent[..3], t0);
+        assert_eq!(asked_from(&mut asm, t0 + 60 * MS), vec![]);
+        feed(&mut asm, &sent[3..], t0 + 70 * MS);
+        for ms in 70..=200 {
+            poll(&mut asm, t0 + ms * MS);
+            assert_eq!(due(&mut asm, t0 + ms * MS), vec![], "{ms} ms");
+        }
+        assert_eq!(asm.in_flight(), 0);
+        assert_eq!(stats.snapshot().resend_budget_spent, 0);
+    }
+
+    /// The resend delay holds for the end too, and counts from the block's
+    /// last packet: with one longer than half the block timeout, a camera that
+    /// paused for less is not asked for the rest.
+    #[test]
+    fn a_long_delay_holds_for_the_end_too() {
+        for next in [vec![], next_leader(6)] {
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.resend.delay = 60 * MS;
+            asm.set_config(config);
+            let (sent, _) = without_end(5, 1);
+            let t0 = Instant::now();
+            feed(&mut asm, &sent, t0);
+            feed(&mut asm, &next, t0);
+            for ms in [0, 52, 59] {
+                assert!(due(&mut asm, t0 + ms * MS).is_empty(), "{ms} ms");
+            }
+            assert_eq!(due(&mut asm, t0 + 60 * MS).len(), 1);
+        }
     }
 
     /// A block whose missing packets exceed its budget is counted once in

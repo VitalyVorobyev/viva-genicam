@@ -25,6 +25,9 @@ release opens with what to read before upgrading.
   carries less than announced**, such as a variable-height frame or event data;
   0.14.0 reported it incomplete. An image that lacks pixels there is still
   incomplete, and the packet is asked for again with resend on ([#269]).
+- **Packets lost at the end of a frame are asked for again**, the trailer
+  included. Nothing after them in the frame showed that they were missing, so
+  it ended as `TrailerMissing` without a request ([#PR]).
 
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
 

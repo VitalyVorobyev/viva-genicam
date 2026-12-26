@@ -32,9 +32,10 @@ const EWMA_ALPHA: f64 = 0.2;
 /// **Resend.** Each packet asked for again counts once in `resend_requested`,
 /// however many requests it took, and then at most once more: in
 /// `resend_recovered` if it arrived, in `resend_unavailable` if the camera
-/// said it no longer has it. What is left was neither — lost again, or its
-/// frame closed first. `resend_budget_spent` counts blocks, not packets: those
-/// whose requests stopped at the budget with packets still missing.
+/// said it no longer has it. What is left was neither — lost again, beyond the
+/// end of a frame shorter than announced, or its frame closed first.
+/// `resend_budget_spent` counts blocks, not packets: those whose requests
+/// stopped at the budget with packets still missing.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct StreamStats {

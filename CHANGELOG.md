@@ -15,14 +15,18 @@ release opens with what to read before upgrading.
 - **A feature over a locked node reports itself read-only.** A Basler
   acA1600-20gm's `ExposureTimeAbs` showed `RW` while `ExposureTimeRaw`, which it
   writes through, was locked and refused the write. A saved configuration
-  leaves such a feature out, as it does one with a lock of its own ([#NNN]).
+  leaves such a feature out, as it does one with a lock of its own ([#269]).
 - **A feature whose index selects an unavailable or locked node says so.** It
-  reported itself available and `RW`, and the write was refused ([#NNN]).
+  reported itself available and `RW`, and the write was refused ([#269]).
 - **A `<Float>` or `<String>` whose value depends on itself is an error.**
   Reading one in a malformed document, or writing such a `<String>`, overflowed
-  the stack and ended the process ([#NNN]).
+  the stack and ended the process ([#269]).
+- **A GigE frame that ends with an empty data packet is complete again when it
+  carries less than announced**, such as a variable-height frame or event data;
+  0.14.0 reported it incomplete. An image that lacks pixels there is still
+  incomplete, and the packet is asked for again with resend on ([#269]).
 
-[#NNN]: https://github.com/VitalyVorobyev/viva-genicam/pull/NNN
+[#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
 
 ## Releases
 

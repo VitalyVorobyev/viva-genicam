@@ -52,6 +52,10 @@ release opens with what to read before upgrading.
 - **A `<StructEntry>` honours `<pIsImplemented>`, `<pIsAvailable>` and
   `<pIsLocked>`.** Its own, else its `<StructReg>`'s (§2.8.6): they were read
   past, so an unavailable entry reported itself available and accepted writes.
+- **A feature over a register the device reports unavailable is unavailable.**
+  `is_implemented` and `is_available` also evaluate the predicates of each node
+  the feature takes its value from through `<pValue>`, so `feature_state`
+  reports it, and a write to it is refused as `Unavailable`.
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257

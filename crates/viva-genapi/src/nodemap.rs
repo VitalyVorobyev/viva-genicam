@@ -1091,30 +1091,37 @@ impl NodeMap {
     /// is implemented by the device.
     ///
     /// Absent `pIsImplemented` defaults to `true` (matching the GenICam spec:
-    /// an undeclared predicate means "always implemented"). Evaluation errors
-    /// propagate to the caller so bad XML is visible rather than silently
-    /// reported as implemented.
+    /// an undeclared predicate means "always implemented"). A feature that
+    /// takes its value through `<pValue>` is implemented only if every node
+    /// along that chain is. Evaluation errors propagate to the caller so bad
+    /// XML is visible rather than silently reported as implemented.
     pub fn is_implemented(&self, name: &str, io: &dyn RegisterIo) -> Result<bool, GenApiError> {
-        let prefs = self.predicate_refs(name)?;
-        match &prefs.p_is_implemented {
-            None => Ok(true),
-            Some(provider) => self.eval_predicate_ref(name, provider, io),
+        self.predicate_refs(name)?;
+        for link in self.value_chain(name) {
+            let Some(node) = self.nodes.get(link) else {
+                continue;
+            };
+            if let Some(provider) = &node.predicates().p_is_implemented
+                && !self.eval_predicate_ref(link, provider, io)?
+            {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     /// Evaluate `pIsAvailable` for `name`.
     ///
     /// Returns `false` when the feature is not implemented or when
-    /// `pIsAvailable` evaluates to zero.
+    /// `pIsAvailable` evaluates to zero, on the feature or on any node it
+    /// takes its value from through `<pValue>`: a feature over a register
+    /// the device reports unavailable is unavailable, as in GenApi, where a
+    /// node's access combines with that of the node it delegates to.
     pub fn is_available(&self, name: &str, io: &dyn RegisterIo) -> Result<bool, GenApiError> {
         if !self.is_implemented(name, io)? {
             return Ok(false);
         }
-        let prefs = self.predicate_refs(name)?;
-        match &prefs.p_is_available {
-            Some(provider) => self.eval_predicate_ref(name, provider, io),
-            None => Ok(true),
-        }
+        self.own_availability(name, io)
     }
 
     /// Refuse a write the device's current state does not permit.
@@ -1384,17 +1391,26 @@ impl NodeMap {
         Ok(unique_in_order(out))
     }
 
-    /// `name`'s own `<pIsAvailable>`, without its `<pIsImplemented>`: `true`
-    /// when it declares none.
+    /// `name`'s `<pIsAvailable>`, and that of each node it takes its value
+    /// from through `<pValue>`, without any `<pIsImplemented>`: `true` when
+    /// none declares one.
     pub(crate) fn own_availability(
         &self,
         name: &str,
         io: &dyn RegisterIo,
     ) -> Result<bool, GenApiError> {
-        match &self.predicate_refs(name)?.p_is_available {
-            Some(provider) => self.eval_predicate_ref(name, provider, io),
-            None => Ok(true),
+        self.predicate_refs(name)?;
+        for link in self.value_chain(name) {
+            let Some(node) = self.nodes.get(link) else {
+                continue;
+            };
+            if let Some(provider) = &node.predicates().p_is_available
+                && !self.eval_predicate_ref(link, provider, io)?
+            {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     /// The provider of `name`'s `<pIsLocked>`, when it reports the feature

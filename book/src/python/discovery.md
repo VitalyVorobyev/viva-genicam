@@ -22,6 +22,9 @@ class GigeDeviceInfo:
     manufacturer: Optional[str]
     model: Optional[str]
     transport: Literal["gige"]
+    serial: Optional[str]          # the serial number, as printed on the device
+    user_name: Optional[str]       # the user-programmable device name
+    version: Optional[str]         # the device version string
 ```
 
 ### Restrict to one NIC

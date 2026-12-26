@@ -59,6 +59,12 @@ class FakeGigeCamera:
     GROUP_MASK: int = _Native.GROUP_MASK
     #: The fake's MAC address, as discovery reports it.
     MAC: str = _Native.MAC
+    #: The serial number the fake reports in discovery.
+    SERIAL: str = _Native.SERIAL
+    #: The user-defined name the fake reports in discovery.
+    USER_NAME: str = _Native.USER_NAME
+    #: The device version the fake reports in discovery.
+    VERSION: str = _Native.VERSION
     #: Register addresses, by the feature or bootstrap register they hold.
     REGISTERS: Mapping[str, int] = _Native.REGISTERS
 

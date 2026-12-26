@@ -10,6 +10,14 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Added
+
+- **`serial`, `user_name` and `version` on Python's `GigeDeviceInfo`.** The
+  Rust `DeviceInfo` already carried them from the camera's discovery answer;
+  Python now has them too, so a program can find a camera by its serial number
+  without opening it. `FakeGigeCamera` has the values it reports as `SERIAL`,
+  `USER_NAME` and `VERSION` ([#257]).
+
 ### Fixed
 
 - **A GVSP data packet that carries no data no longer completes a frame.**
@@ -19,6 +27,7 @@ release opens with what to read before upgrading.
   packet is asked for again ([#256]).
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
+[#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257
 
 ## Releases
 

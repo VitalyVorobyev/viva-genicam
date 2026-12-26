@@ -138,7 +138,8 @@ Added in milestone S (backlog SR-04, SR-03, SR-22):
   retries included, stop at a quarter of its packets (rounded up). The
   numbers are `FrameStream` setters. A lost trailer is never asked for:
   nothing after it says it is missing. A refused or short packet counts as
-  arrived — the camera would send the same bytes again.
+  arrived — the camera would send the same bytes again; one that carries no
+  data does not (2026-12-26 amendment).
 - **The request** is `PACKETRESEND_CMD` in the layout Wireshark dissects — 12
   bytes, or 20 with extended ids (flag `0x10`) — with no acknowledgement
   asked, sent by the receive thread **from the stream socket** to the camera's
@@ -282,3 +283,17 @@ rules and stop behavior do not change. Keep the default shared with the U3V
 frame handoff (ADR-0032); its constructor/enqueue/consumer regressions and fake
 suite pass, while only GigE hardware was measured for this amendment. No buffer
 pool, public configuration surface or CPU-speedup claim is introduced.
+
+**2026-12-26 amendment (#255, #256):** a data packet that carries no data used
+to count as a short one, so it could pass as the block's last packet: the frame
+completed without that packet's data, and resend never asked for it. It is now
+ignored, counted in `packets_ignored_malformed`, and its gap stays open: resend
+asks for the packet, or the block closes `Incomplete`. It still ends the wait
+for a leader sent early. One empty packet is accepted: the one right after a
+full last packet, where the data already placed is all the block announces —
+the leader's geometry, or `PayloadSize` for a payload with chunks — because it
+leaves nothing out. The case was reproduced on the fake camera. A FLIR Blackfly
+S once gave its user a frame reported complete with 609,552 of its 614,400
+bytes, exactly its 68 full packets without the last; an empty packet would
+explain it, but there is no capture. Whether some camera ends a block that is
+shorter than announced with an empty packet is open (backlog SR-35).

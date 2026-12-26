@@ -66,9 +66,11 @@ release opens with what to read before upgrading.
   or `<Enumeration>` whose `<pValue>` names one was refused as "an Enumeration,
   not an Integer", as `VCDTriggerEnable` is on The Imaging Source's DMK
   33GP2000e and 33GX174; reading it now gives the current entry's value, and
-  writing it, or an `<Integer>` over one, selects the entry with that value.
+  writing it, or an `<Integer>` over one, selects the entry with that value
+  ([#267]).
 - **An `<Enumeration>` or `<Integer>` whose value depends on itself is an
-  error.** Reading one in a malformed document panicked or overflowed the stack.
+  error.** Reading one in a malformed document panicked or overflowed the stack
+  ([#267]).
 - **A write to a node with `<pValueCopy>` targets reaches them.** `set_integer`,
   `set_float`, `set_enum` and `set_bool` write the `<pValue>` and each target in
   the order the document gives them (GenICam Standard v2.1.1 §2.8.5), a target
@@ -90,6 +92,7 @@ release opens with what to read before upgrading.
 [#264]: https://github.com/VitalyVorobyev/viva-genicam/pull/264
 [#265]: https://github.com/VitalyVorobyev/viva-genicam/pull/265
 [#266]: https://github.com/VitalyVorobyev/viva-genicam/pull/266
+[#267]: https://github.com/VitalyVorobyev/viva-genicam/pull/267
 
 ## Releases
 

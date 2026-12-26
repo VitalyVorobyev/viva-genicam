@@ -4,14 +4,15 @@
 //! register address but with unique bitfield metadata. The shared parts —
 //! address terms, length, access mode, byte order, sign — are declared once on
 //! the `<StructReg>` and inherited; an entry may override the access mode and
-//! sign for its own bits.
+//! sign for its own bits, and may declare its own `<pIsImplemented>`,
+//! `<pIsAvailable>` and `<pIsLocked>`, each overriding the register's.
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use super::{
     NodeMetaBuilder, TAG_CACHABLE, TAG_CACHEABLE, TAG_P_ADDRESS, TAG_P_INDEX, TAG_POLLING_TIME,
-    handle_invalidator_start, index_offset, parse_polling_time,
+    handle_invalidator_start, handle_predicate_start, index_offset, parse_polling_time,
 };
 use crate::util::{
     attribute_value, attribute_value_required, parse_address, parse_u64, read_text_start,
@@ -47,6 +48,10 @@ pub(crate) fn parse_struct_reg(
     // node which are not present already in the <StructEntry> element"
     // (GenICam Standard v2.1.1 §2.8.6): its visibility, tooltip, ...
     let mut shared_meta = NodeMetaBuilder::default();
+    // Likewise `<pIsImplemented>`, `<pIsAvailable>` and `<pIsLocked>`: what
+    // the register declares applies to every entry that declares no such
+    // element of its own.
+    let mut shared_predicates = PredicateRefs::default();
     let mut entries = Vec::new();
     let node_name = start.name().as_ref().to_string();
     let mut buf = Vec::new();
@@ -124,6 +129,7 @@ pub(crate) fn parse_struct_reg(
                 }
                 _ => {
                     if !handle_invalidator_start(reader, e, &mut invalidators)?
+                        && !handle_predicate_start(reader, e, &mut shared_predicates)?
                         && !shared_meta.handle_start(reader, e)?
                     {
                         // Inherited by every entry, as what it does read is.
@@ -198,6 +204,20 @@ pub(crate) fn parse_struct_reg(
                     entry_invalidators.push(provider);
                 }
             }
+            let predicates = PredicateRefs {
+                p_is_implemented: entry
+                    .predicates
+                    .p_is_implemented
+                    .or_else(|| shared_predicates.p_is_implemented.clone()),
+                p_is_available: entry
+                    .predicates
+                    .p_is_available
+                    .or_else(|| shared_predicates.p_is_available.clone()),
+                p_is_locked: entry
+                    .predicates
+                    .p_is_locked
+                    .or_else(|| shared_predicates.p_is_locked.clone()),
+            };
             NodeDecl::Integer {
                 name: entry.name,
                 meta,
@@ -218,7 +238,7 @@ pub(crate) fn parse_struct_reg(
                 p_inc: None,
                 value: None,
                 indexed: None,
-                predicates: PredicateRefs::default(),
+                predicates,
                 // Declared once on the `<StructReg>`, so every entry — each a
                 // view of the same register — goes stale together; and on an
                 // entry, for that entry alone (Basler's a2A4096-44g5m names
@@ -262,6 +282,9 @@ struct StructEntryData {
     /// The entry's own metadata: a `<StructEntry>` is a node of its own, with
     /// a tooltip, a visibility and `<Streamable>` (GenICam Standard v2.1.1 §3.2).
     meta: NodeMetaBuilder,
+    /// `<pIsImplemented>`, `<pIsAvailable>` and `<pIsLocked>` declared on the
+    /// entry, each overriding the `<StructReg>`'s.
+    predicates: PredicateRefs,
     /// `<pInvalidator>`s declared on the entry, after the `<StructReg>`'s.
     invalidators: Vec<String>,
 }
@@ -279,6 +302,7 @@ fn parse_struct_entry(
     let mut sign: Option<Sign> = None;
     let mut byte_order = default_byte_order;
     let mut meta = NodeMetaBuilder::default();
+    let mut predicates = PredicateRefs::default();
     let mut invalidators = Vec::new();
     let node_name = start.name().as_ref().to_string();
     let mut buf = Vec::new();
@@ -313,7 +337,9 @@ fn parse_struct_entry(
                     }
                 }
                 _ => {
-                    if !handle_invalidator_start(reader, e, &mut invalidators)? {
+                    if !handle_invalidator_start(reader, e, &mut invalidators)?
+                        && !handle_predicate_start(reader, e, &mut predicates)?
+                    {
                         meta.handle_or_ignore(reader, e)?;
                     }
                 }
@@ -352,6 +378,7 @@ fn parse_struct_entry(
         access,
         sign,
         meta,
+        predicates,
         invalidators,
     })
 }

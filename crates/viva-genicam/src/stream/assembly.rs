@@ -12,10 +12,11 @@
 //!   completes while an older one still waits is held until that one closes.
 //! - **Completion** needs the leader, the trailer and every data packet the
 //!   trailer accounts for, in any order. A trailer that arrives early only
-//!   records how many packets there are; a data packet that carries no data
-//!   is not an arrival, except right after the last of the data. A plain image
-//!   whose pixels need more packets than the trailer counts needs those too
-//!   ([`BlockInFlight::last_data_packet`]).
+//!   records how many packets there are. A plain image whose pixels need more
+//!   packets than the trailer counts needs those too
+//!   ([`BlockInFlight::last_data_packet`]). A data packet that carries no data
+//!   is not an arrival; one that the trailer counts last ends the block, unless
+//!   an image has pixels there ([`BlockInFlight::last_needed`]).
 //! - **Inactivity timeout.** A block closes incomplete when nothing has arrived
 //!   for it for the block timeout (default [`DEFAULT_BLOCK_TIMEOUT`]), counted
 //!   from its **last** packet — a slow transfer with small gaps completes.
@@ -221,6 +222,14 @@ enum Resolution {
     Unsupported,
 }
 
+/// A data packet that carried no data.
+#[derive(Debug, Clone, Copy)]
+struct EmptyPacket {
+    id: u32,
+    /// It came empty again after resend asked for it.
+    answered: bool,
+}
+
 #[derive(Debug)]
 struct BlockInFlight {
     block_id: u64,
@@ -238,16 +247,17 @@ struct BlockInFlight {
     /// geometry and the trailer's Size Y; 0 until both are in, and where they
     /// do not give the size.
     image_packets: u32,
-    /// An empty data packet that came before the leader, which alone says
-    /// whether it leaves data out.
-    undecided_empty: Option<GvspHeader>,
+    /// Whether the trailer gave the height behind [`Self::image_packets`].
+    /// Otherwise it is the leader's, which a frame may fall short of.
+    height_known: bool,
+    /// The empty data packet with the highest id, none beyond the trailer's
+    /// count: a block ends with one at most. It never counts as arrived;
+    /// [`Self::last_needed`] says whether the block can do without it.
+    empty: Option<EmptyPacket>,
     buffer: Vec<u8>,
     /// The size the buffer was given before any packet arrived: `PayloadSize`
     /// or the leader's geometry, whichever is larger; 0 when neither is known.
     planned: usize,
-    /// How many bytes the block carries, by its leader's geometry for a plain
-    /// image, else by `PayloadSize`; 0 when neither is known.
-    announced: usize,
     /// End of the furthest byte written.
     extent: usize,
     /// Data packets received, indexed by packet id − 1.
@@ -270,36 +280,73 @@ impl BlockInFlight {
     fn last_data_packet(&self) -> Option<u32> {
         let counted = self.trailer.as_ref()?.last_payload_id;
         let last = match self.short_packet {
+            _ if !self.height_known => 0,
             Some((id, ..)) if id < self.image_packets => id,
             _ => self.image_packets,
         };
         Some(counted.max(last))
     }
 
+    /// Id of the last data packet the block must have to be whole; `None`
+    /// before the trailer.
+    ///
+    /// It is [`Self::last_data_packet`], or the one before it where that one
+    /// came empty and no pixel of an image belongs there: the data then ended
+    /// with a full packet (SR-35). Where nothing gives the size
+    /// ([`Self::image_packets`] is 0), the camera's word is taken for it.
+    fn last_needed(&self) -> Option<u32> {
+        let last = self.last_data_packet()?;
+        let ends_empty = self.empty.is_some_and(|e| e.id == last) && self.image_packets < last;
+        Some(last - u32::from(ends_empty))
+    }
+
+    /// Whether every data packet the block needs is in.
+    fn is_whole(&self) -> bool {
+        self.last_needed()
+            .is_some_and(|last| self.bitmap.first_n_complete(last as usize))
+    }
+
+    /// Whether resend may still bring data for the empty packet that
+    /// [`Self::last_needed`] leaves out. Not where the image's size shows that
+    /// there is none.
+    fn may_get_data(&self, now: Instant) -> bool {
+        let (Some(empty), Some(resend)) = (&self.empty, &self.resend) else {
+            return false;
+        };
+        self.image_packets == 0
+            && Some(empty.id) == self.last_data_packet()
+            && !empty.answered
+            && resend.may_bring(empty.id, now)
+    }
+
     /// Work out [`Self::image_packets`] once the leader and the trailer are in.
     ///
     /// The trailer's Size Y is the height the block delivered. At 0 (a camera
     /// that does not fill it, or a trailer too short to hold it) or above the
-    /// leader's, the height is not known, and the trailer's count stands.
+    /// leader's, the height is not known. The trailer's count then stands, but
+    /// an empty packet is still held against the leader's height.
     fn size_image(&mut self, config: &AssemblyConfig) {
         let (Some(leader), Some(trailer), Some(payload_type)) =
             (&self.leader, &self.trailer, self.leader_payload_type)
         else {
             return;
         };
-        if !is_image_payload(payload_type)
-            || has_extended_chunks(payload_type)
-            || !(1..=leader.height).contains(&trailer.size_y)
-        {
+        if !is_image_payload(payload_type) || has_extended_chunks(payload_type) {
             return;
         }
+        self.height_known = (1..=leader.height).contains(&trailer.size_y);
+        let lines = if self.height_known {
+            trailer.size_y
+        } else {
+            leader.height
+        };
         let header_len = if self.extended_ids {
             GVSP_EXTENDED_HEADER_SIZE
         } else {
             GVSP_HEADER_SIZE
         };
         let stride = payload_stride(config.packet_size, header_len);
-        self.image_packets = image_packets(leader, trailer.size_y, stride, config).unwrap_or(0);
+        self.image_packets = image_packets(leader, lines, stride, config).unwrap_or(0);
     }
 }
 
@@ -458,7 +505,11 @@ impl Assembler {
         {
             self.touch(header.block_id, now);
             self.stats.record_ignored_packet(IgnoredPacket::ErrorStatus);
-            self.on_resend_answer(&header, answer);
+            if let Some(index) = self.on_resend_answer(&header, answer) {
+                // The refused packet may be all the block waited for.
+                self.try_complete(index, now);
+                self.emit(out);
+            }
             return;
         }
         let packet = match parse_packet_ref(datagram) {
@@ -525,11 +576,6 @@ impl Assembler {
         let arrived = match content {
             Content::Leader(leader) => {
                 self.on_leader(index, leader);
-                if let Some(empty) = self.in_flight[index].undecided_empty.take()
-                    && self.on_payload(index, &empty, &[])
-                {
-                    self.track_arrival(index, empty.packet_id, false, now);
-                }
                 true
             }
             Content::Payload(data) => self.on_payload(index, &header, data),
@@ -556,24 +602,24 @@ impl Assembler {
         }
     }
 
-    /// A camera's answer to a resend request it could not serve.
-    fn on_resend_answer(&mut self, header: &GvspHeader, answer: Option<Answer>) {
-        let block = self
+    /// A camera's answer to a resend request it could not serve. Returns the
+    /// index of the block, if the answer closed packets of one.
+    fn on_resend_answer(&mut self, header: &GvspHeader, answer: Option<Answer>) -> Option<usize> {
+        let index = self
             .in_flight
-            .iter_mut()
-            .find(|b| b.block_id == header.block_id && b.resolved.is_none());
-        let (Some(block), Some(answer)) = (block, answer) else {
+            .iter()
+            .position(|b| b.block_id == header.block_id && b.resolved.is_none());
+        let (Some(index), Some(answer)) = (index, answer) else {
             debug!(
                 block_id = header.block_id,
                 packet_id = header.packet_id,
                 status = format_args!("{:#06x}", header.status),
                 "resend answer for a block not in flight, or one to retry"
             );
-            return;
+            return None;
         };
-        let Some(resend) = block.resend.as_mut() else {
-            return;
-        };
+        let block = &mut self.in_flight[index];
+        let resend = block.resend.as_mut()?;
         let gone = resend.unavailable(header.packet_id, answer);
         debug!(
             block_id = header.block_id,
@@ -585,6 +631,7 @@ impl Assembler {
         if gone > 0 {
             self.stats.record_resend_unavailable(gone);
         }
+        Some(index)
     }
 
     /// Append the resend requests due at `now`, in block order.
@@ -637,11 +684,15 @@ impl Assembler {
         }
     }
 
-    /// Close every block that has been silent for the block timeout.
+    /// Close every block that has been silent for the block timeout, and
+    /// complete those that waited for an empty packet resend cannot bring.
     pub(crate) fn poll(&mut self, now: Instant, out: &mut Vec<AssembledBlock>) {
         let timeout = self.config.block_timeout;
         let newest = self.in_flight.len().saturating_sub(1);
         for index in 0..self.in_flight.len() {
+            if self.in_flight[index].empty.is_some() {
+                self.try_complete(index, now);
+            }
             let block = &self.in_flight[index];
             if block.resolved.is_some()
                 || now.saturating_duration_since(block.last_packet) < timeout
@@ -756,9 +807,9 @@ impl Assembler {
             unsupported: false,
             trailer: None,
             image_packets: 0,
-            undecided_empty: None,
+            height_known: false,
+            empty: None,
             planned: buffer.len(),
-            announced: self.config.payload_size.unwrap_or(0),
             buffer,
             extent: 0,
             bitmap,
@@ -814,12 +865,7 @@ impl Assembler {
         });
         // `PayloadSize` normally covers the geometry; a stale one read before
         // a ROI or format change does not, and the leader wins.
-        let size = geometry_size(&image);
-        // Chunks come on top of the geometry, and only `PayloadSize` counts them.
-        if !has_extended_chunks(leader.payload_type) {
-            block.announced = size;
-        }
-        let estimate = size.min(ESTIMATE_CAP);
+        let estimate = geometry_size(&image).min(ESTIMATE_CAP);
         self.largest_estimate = self.largest_estimate.max(estimate);
         block.planned = block.planned.max(estimate);
         if block.buffer.len() < estimate {
@@ -859,36 +905,44 @@ impl Assembler {
         // it would pass as the block's short last packet and complete the block
         // without that packet's data. Its gap stays open, so resend asks for
         // the packet again. It still shows that the camera has started sending
-        // the block, which `poll` needs. Only where the data ends with a full
-        // packet does an empty one after it leave nothing out. Where that is,
-        // the leader says: until it is in, the packet waits. A block sends one
-        // such packet at most, after all others, so the highest id is kept.
-        let leader = block.leader_payload_type.is_some();
-        let at_end = leader
-            && block.announced > 0
-            && u64::from(packet_id - 1) * stride as u64 == block.announced as u64;
-        if data.is_empty() && !at_end {
+        // the block, which `poll` needs. Whether the block can end with it is
+        // decided when all else is in, so the order of arrival does not matter.
+        if data.is_empty() {
             block.any_payload = true;
-            if !leader {
-                let earlier = block.undecided_empty;
-                if earlier.is_none_or(|e| e.packet_id < packet_id) {
-                    block.undecided_empty = Some(*header);
-                }
-                if earlier.is_none() {
-                    return false;
+            // Beyond the trailer's count it cannot be the block's last.
+            let beyond = block
+                .trailer
+                .as_ref()
+                .is_some_and(|t| packet_id > t.last_payload_id);
+            // One is kept, and counted when the block leaves.
+            if beyond || block.empty.is_some() {
+                self.stats.record_ignored_packet(IgnoredPacket::Malformed);
+            }
+            let answered = block
+                .resend
+                .as_ref()
+                .is_some_and(|resend| resend.was_asked_for(packet_id));
+            match &mut block.empty {
+                _ if beyond => {}
+                Some(empty) if packet_id < empty.id => {}
+                Some(empty) if packet_id == empty.id => empty.answered |= answered,
+                empty => {
+                    *empty = Some(EmptyPacket {
+                        id: packet_id,
+                        answered,
+                    });
                 }
             }
             debug!(
                 block_id = block.block_id,
-                packet_id, "ignoring a GVSP data packet that carries no data"
+                packet_id, "a GVSP data packet carries no data"
             );
-            self.stats.record_ignored_packet(IgnoredPacket::Malformed);
             return false;
         }
         // Before the leader, what an image needs beyond a trailer whose id is
         // too low is not known: such a packet is kept, as one that came before
         // the trailer is.
-        if leader
+        if block.leader_payload_type.is_some()
             && block
                 .last_data_packet()
                 .is_some_and(|last| packet_id > last)
@@ -990,6 +1044,9 @@ impl Assembler {
             size_y: trailer.size_y,
             payload_type: trailer.payload_type,
         });
+        if block.empty.take_if(|e| e.id > last_payload_id).is_some() {
+            self.stats.record_ignored_packet(IgnoredPacket::Malformed);
+        }
         block.size_image(&self.config);
         if block.unsupported {
             block.resolved = Some(Resolution::Unsupported);
@@ -1029,12 +1086,15 @@ impl Assembler {
             return;
         };
         let counted = trailer.last_payload_id;
-        if !block.bitmap.first_n_complete(counted as usize) {
-            return;
-        }
-        if block.bitmap.first_n_complete(last as usize) {
-            block.resolved = Some(Resolution::Frame(FrameStatus::Complete));
-        } else if let Some(resend) = block.resend.as_mut() {
+        if block.is_whole() {
+            // An empty packet that may lack data holds the block open for as
+            // long as resend can bring it.
+            if !block.may_get_data(now) {
+                block.resolved = Some(Resolution::Frame(FrameStatus::Complete));
+            }
+        } else if block.bitmap.first_n_complete(counted as usize)
+            && let Some(resend) = block.resend.as_mut()
+        {
             // Everything the trailer counts is in and the image goes on: no
             // later packet shows these gaps, so they are opened here.
             let bitmap = &block.bitmap;
@@ -1043,16 +1103,20 @@ impl Assembler {
         }
     }
 
-    /// Resolve an unfinished block with what it has.
+    /// Resolve an unfinished block with what it has. It is complete if all it
+    /// still waited for was the data of an empty packet that may have none.
     fn close(&mut self, index: usize) {
         let block = &mut self.in_flight[index];
         if block.unsupported {
             block.resolved = Some(Resolution::Unsupported);
             return;
         }
-        let status = if let Some(trailer) = &block.trailer {
+        let status = if block.leader.is_some() && block.is_whole() {
+            FrameStatus::Complete
+        } else if let Some(trailer) = &block.trailer {
             let counted = trailer.last_payload_id;
-            if block.image_packets > counted
+            if block.height_known
+                && block.image_packets > counted
                 && block.bitmap.first_n_complete(counted as usize)
                 && !self.warned.short_image
             {
@@ -1096,7 +1160,13 @@ impl Assembler {
                 break;
             };
             let resolution = block.resolved.expect("checked above");
-            if block.undecided_empty.is_some() {
+            // An empty packet that ends an image which is all there is known to
+            // leave nothing out. Any other is counted.
+            if block.empty.is_some()
+                && !(block.image_packets > 0
+                    && block.is_whole()
+                    && block.last_needed() < block.last_data_packet())
+            {
                 self.stats.record_ignored_packet(IgnoredPacket::Malformed);
             }
             self.spare_bitmaps.push(std::mem::take(&mut block.bitmap));
@@ -1166,8 +1236,8 @@ impl Assembler {
 /// The size a block was meant to have (GenTL's `BUFFER_INFO_DATA_SIZE`): its
 /// length when complete; exact too when the trailer and the last data packet
 /// arrived, since the last packet ends the payload; otherwise the planned size,
-/// no larger than the block's packet count ([`BlockInFlight::last_data_packet`])
-/// allows and no smaller than what arrived.
+/// no larger than the packets the block needs ([`BlockInFlight::last_needed`])
+/// allow and no smaller than what arrived.
 fn expected_size(block: &BlockInFlight, status: FrameStatus, packet_size: u32) -> Option<usize> {
     if status.is_complete() {
         return Some(block.extent);
@@ -1178,7 +1248,7 @@ fn expected_size(block: &BlockInFlight, status: FrameStatus, packet_size: u32) -
         GVSP_HEADER_SIZE
     };
     let stride = payload_stride(packet_size, header_len).max(1);
-    let trailer_bound = block.last_data_packet().map(|last| {
+    let trailer_bound = block.last_needed().map(|last| {
         let last = last as usize;
         (last, last.saturating_mul(stride))
     });
@@ -1203,7 +1273,7 @@ fn expected_size(block: &BlockInFlight, status: FrameStatus, packet_size: u32) -
 /// the leader if it was lost. Bounded by the bitmap, not by the count the
 /// trailer claims.
 fn missing_with_trailer(block: &BlockInFlight) -> u32 {
-    let last = block.last_data_packet().unwrap_or(0) as usize;
+    let last = block.last_needed().unwrap_or(0) as usize;
     let tracked = last.min(block.bitmap.len());
     let holes = (0..tracked)
         .filter(|slot| !block.bitmap.contains(*slot))
@@ -1741,8 +1811,13 @@ mod tests {
     fn emptied(datagram: &Datagram, id: u32) -> Datagram {
         let mut empty = datagram.clone();
         empty.packet_id = id;
-        empty.bytes[5..8].copy_from_slice(&id.to_be_bytes()[1..]);
-        empty.bytes.truncate(GVSP_HEADER_SIZE);
+        if empty.bytes[4] & 0x80 != 0 {
+            empty.bytes[16..20].copy_from_slice(&id.to_be_bytes());
+            empty.bytes.truncate(GVSP_EXTENDED_HEADER_SIZE);
+        } else {
+            empty.bytes[5..8].copy_from_slice(&id.to_be_bytes()[1..]);
+            empty.bytes.truncate(GVSP_HEADER_SIZE);
+        }
         empty
     }
 
@@ -2224,6 +2299,450 @@ mod tests {
                 (snap.packets_ignored_malformed, snap.packets_size_mismatch),
                 (1, 0)
             );
+        }
+    }
+
+    /// `data` as `block` sends it, then an empty data packet that the trailer
+    /// counts.
+    fn with_empty_end(block: &BlockSpec, data: &[u8]) -> Vec<Datagram> {
+        let mut datagrams = block_datagrams(block, data);
+        let end = datagrams.len() - 1;
+        datagrams.insert(end, emptied(&datagrams[1], end as u32));
+        renumber_trailer(&mut datagrams, end as u32 + 1);
+        datagrams
+    }
+
+    fn for_block(
+        block: &BlockSpec,
+        payload_size: Option<usize>,
+        resend: bool,
+    ) -> (Assembler, StreamStatsAccumulator) {
+        let stats = StreamStatsAccumulator::new();
+        let mut config = AssemblyConfig::new(block.packet_size);
+        config.payload_size = payload_size;
+        config.resend.enabled = resend;
+        (Assembler::new(config, stats.clone()), stats)
+    }
+
+    fn asks_for(block: &BlockSpec, id: u32) -> Vec<ResendRequest> {
+        vec![ResendRequest {
+            block_id: block.block_id,
+            first: id,
+            last: id,
+            extended_ids: block.extended_ids,
+        }]
+    }
+
+    fn ids(order: &[Datagram]) -> Vec<u32> {
+        order.iter().map(|d| d.packet_id).collect()
+    }
+
+    /// SR-35: an empty data packet is judged by the lines the trailer says the
+    /// block delivered, not by the leader's height. Two lines of four fill two
+    /// packets, so the empty third leaves nothing out: there is nothing to ask
+    /// for, in any order of arrival (Codex review of #268).
+    #[test]
+    fn an_empty_packet_after_a_frame_of_fewer_lines_is_accepted_in_any_order() {
+        for (extended_ids, stride) in [(false, 540), (true, 528)] {
+            let mut block = spec(3, stride, 4);
+            (block.extended_ids, block.size_y) = (extended_ids, 2);
+            let data = image(2 * stride as usize, 70);
+            let datagrams = with_empty_end(&block, &data);
+            assert_eq!(ids(&datagrams), [0, 1, 2, 3, 4]);
+            for (payload_size, resend) in [
+                (None, false),
+                (None, true),
+                (Some(4 * stride as usize), false),
+                (Some(4 * stride as usize), true),
+            ] {
+                for order in every_order(&datagrams) {
+                    let case = format!(
+                        "extended {extended_ids}, PayloadSize {payload_size:?}, resend {resend}, \
+                         order {:?}",
+                        ids(&order)
+                    );
+                    let (mut asm, stats) = for_block(&block, payload_size, resend);
+                    let out = feed(&mut asm, &order, Instant::now());
+                    assert_eq!(out.len(), 1, "{case}");
+                    assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+                    assert!(out[0].payload.as_ref() == data, "{case}");
+                    assert_eq!(stats.snapshot().packets_ignored(), 0, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Blocks whose size nothing gives, each of 1080 bytes in two full packets.
+    fn blocks_of_unknown_size() -> Vec<(&'static str, BlockSpec, Option<usize>)> {
+        let with = |edit: &dyn Fn(&mut BlockSpec)| {
+            let mut s = spec(3, 540, 4);
+            edit(&mut s);
+            s
+        };
+        let evt30 = 0x8110_0E30;
+        vec![
+            (
+                "event data",
+                with(&|s| {
+                    (s.width, s.height, s.size_y, s.pixel_format) = (1, 64_000, 1080, evt30);
+                }),
+                Some(64_000),
+            ),
+            (
+                "an image with chunks",
+                with(&|s| s.payload_type = 0x4001),
+                Some(4 * 540),
+            ),
+            (
+                "GigE Vision 1.x chunks",
+                with(&|s| s.payload_type = 0x0005),
+                None,
+            ),
+            (
+                "a vendor format",
+                with(&|s| s.pixel_format = 0x8108_0001),
+                None,
+            ),
+            (
+                "an image above PayloadSize",
+                with(&|_| {}),
+                Some(2 * 540 + 1),
+            ),
+        ]
+    }
+
+    /// Where nothing gives a block's size, an empty packet at its end cannot be
+    /// told from one that leaves data out. With no way to ask, the block
+    /// completes as sent, and the packet is counted.
+    #[test]
+    fn an_empty_packet_after_a_block_of_unknown_size_is_accepted_in_any_order() {
+        let data = image(1080, 71);
+        for (name, block, payload_size) in blocks_of_unknown_size() {
+            for order in every_order(&with_empty_end(&block, &data)) {
+                let case = format!("{name}, order {:?}", ids(&order));
+                let (mut asm, stats) = for_block(&block, payload_size, false);
+                let out = feed(&mut asm, &order, Instant::now());
+                assert_eq!(out.len(), 1, "{case}");
+                assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+                assert!(out[0].payload.as_ref() == data, "{case}");
+                let snap = stats.snapshot();
+                assert_eq!(snap.packets_ignored_malformed, 1, "{case}");
+                assert_eq!(snap.packets_ignored(), 1, "{case}");
+            }
+        }
+    }
+
+    /// With resend on, the packet is asked for first. Its data is used if it
+    /// comes. If it comes empty again, or not at all, the block completes as
+    /// sent.
+    #[test]
+    fn an_empty_packet_after_a_block_of_unknown_size_is_asked_for_first() {
+        let data = image(1080, 72);
+        let whole = image(1080 + 100, 72);
+        for (name, block, payload_size) in blocks_of_unknown_size() {
+            let datagrams = with_empty_end(&block, &data);
+            let sent = block_datagrams(&block, &whole)[3].clone();
+            assert_eq!((sent.kind, sent.packet_id), (PacketKind::Payload, 3));
+            let answers = [
+                ("the data", Some(sent), &whole),
+                ("empty again", Some(datagrams[3].clone()), &data),
+                ("silence", None, &data),
+            ];
+            for order in every_order(&datagrams) {
+                for (what, answer, expected) in &answers {
+                    let case = format!("{name}, {what}, order {:?}", ids(&order));
+                    let (mut asm, stats) = for_block(&block, payload_size, true);
+                    let t0 = Instant::now();
+                    assert!(feed(&mut asm, &order, t0).is_empty(), "{case}");
+                    // A repeat on the way is not an answer.
+                    assert!(feed(&mut asm, &datagrams[3..4], t0).is_empty(), "{case}");
+                    let asked = due(&mut asm, t0 + 2 * MS);
+                    assert_eq!(asked, asks_for(&block, 3), "{case}");
+                    let out = match answer {
+                        Some(answer) => feed(&mut asm, std::slice::from_ref(answer), t0 + 3 * MS),
+                        None => poll(&mut asm, t0 + 100 * MS),
+                    };
+                    assert_eq!(out.len(), 1, "{case}");
+                    assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+                    assert!(out[0].payload.as_ref() == expected.as_slice(), "{case}");
+                    let recovered = u64::from(*what == "the data");
+                    let snap = stats.snapshot();
+                    assert_eq!(snap.resend_recovered, recovered, "{case}");
+                    assert_eq!(snap.packets_missing, 0, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The bare header with which a camera refuses to resend packet `id`.
+    fn refusal(status: u16, block_id: u16, id: u8) -> Datagram {
+        let [s1, s0] = status.to_be_bytes();
+        let [b1, b0] = block_id.to_be_bytes();
+        Datagram {
+            block_id: u64::from(block_id),
+            packet_id: u32::from(id),
+            kind: PacketKind::Payload,
+            bytes: vec![s1, s0, b1, b0, 0x03, 0, 0, id],
+        }
+    }
+
+    const REFUSALS: [u16; 3] = [0x800C, 0x8012, 0x8011];
+
+    /// A refusal ends the wait for an empty packet's data: the block completes
+    /// at once, and with it the one held behind it.
+    #[test]
+    fn a_refusal_completes_a_block_that_waits_for_an_empty_packet() {
+        let data = image(1080, 76);
+        let behind = block_datagrams(&spec(4, 64, 32), &image(2048, 77));
+        for (name, block, payload_size) in blocks_of_unknown_size() {
+            for status in REFUSALS {
+                let case = format!("{name}, {status:#06x}");
+                let (mut asm, stats) = for_block(&block, payload_size, true);
+                let t0 = Instant::now();
+                assert!(feed(&mut asm, &with_empty_end(&block, &data), t0).is_empty());
+                assert!(feed(&mut asm, &behind, t0).is_empty(), "{case}");
+                // Before it was asked for, a refusal answers nothing.
+                if status != 0x8011 {
+                    assert!(feed(&mut asm, &[refusal(status, 3, 3)], t0).is_empty());
+                }
+                assert_eq!(due(&mut asm, t0 + 2 * MS), asks_for(&block, 3), "{case}");
+                let out = feed(&mut asm, &[refusal(status, 3, 3)], t0 + 3 * MS);
+                let left: Vec<_> = out.iter().map(|b| (b.block_id, b.status)).collect();
+                let whole = FrameStatus::Complete;
+                assert_eq!(left, [(3, whole), (4, whole)], "{case}");
+                assert!(out[0].payload.as_ref() == data, "{case}");
+                assert_eq!(stats.snapshot().resend_unavailable, 1, "{case}");
+            }
+        }
+    }
+
+    /// The refusal of the empty packet says nothing about another one that is
+    /// missing: the block waits for that, and completes when it comes.
+    #[test]
+    fn a_refused_empty_packet_does_not_stand_for_a_lost_one() {
+        let data = image(1080, 78);
+        for (name, block, payload_size) in blocks_of_unknown_size() {
+            for status in REFUSALS {
+                for comes in [false, true] {
+                    let case = format!("{name}, {status:#06x}, comes {comes}");
+                    let (mut asm, _) = for_block(&block, payload_size, true);
+                    let mut config = asm.config();
+                    config.resend.budget = 1.0;
+                    asm.set_config(config);
+                    let mut datagrams = with_empty_end(&block, &data);
+                    let lost = datagrams.remove(1);
+                    let t0 = Instant::now();
+                    assert!(feed(&mut asm, &datagrams, t0).is_empty());
+                    assert_eq!(due(&mut asm, t0 + 2 * MS).len(), 2, "{case}");
+                    let refused = [refusal(status, 3, 3)];
+                    assert!(feed(&mut asm, &refused, t0 + 3 * MS).is_empty(), "{case}");
+                    assert!(poll(&mut asm, t0 + 90 * MS).is_empty(), "{case}");
+                    let (out, expected) = if comes {
+                        (feed(&mut asm, &[lost], t0 + 90 * MS), FrameStatus::Complete)
+                    } else {
+                        (
+                            poll(&mut asm, t0 + 103 * MS),
+                            FrameStatus::Incomplete { missing_packets: 1 },
+                        )
+                    };
+                    assert_eq!(out.len(), 1, "{case}");
+                    assert_eq!(out[0].status, expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A camera that does not answer costs what the requests take: the block
+    /// completes when the last one has had its time, or when the budget is
+    /// spent, not at the block timeout.
+    #[test]
+    fn an_empty_packet_is_waited_for_no_longer_than_resend_asks() {
+        let data = image(1080, 79);
+        // Five packets: a quarter is two requests, all of them is three.
+        for (budget, asked_at, done_at) in [
+            (0.0, vec![], 3),
+            (0.25, vec![2, 22], 43),
+            (1.0, vec![2, 22, 42], 62),
+        ] {
+            for (name, block, payload_size) in blocks_of_unknown_size() {
+                let case = format!("{name}, budget {budget}");
+                let (mut asm, stats) = for_block(&block, payload_size, true);
+                let mut config = asm.config();
+                config.resend.budget = budget;
+                asm.set_config(config);
+                let t0 = Instant::now();
+                assert!(feed(&mut asm, &with_empty_end(&block, &data), t0).is_empty());
+                let mut asked = Vec::new();
+                // As the receive thread does: poll, then ask.
+                let done = (0..100).find_map(|ms| {
+                    let out = poll(&mut asm, t0 + ms * MS);
+                    if !due(&mut asm, t0 + ms * MS).is_empty() {
+                        asked.push(ms);
+                    }
+                    out.into_iter().next().map(|block| (ms, block))
+                });
+                let (ms, out) = done.expect(&case);
+                assert_eq!((asked, ms), (asked_at.clone(), done_at), "{case}");
+                assert_eq!(out.status, FrameStatus::Complete, "{case}");
+                assert!(out.payload.as_ref() == data, "{case}");
+                assert_eq!(stats.snapshot().packets_missing, 0, "{case}");
+            }
+        }
+    }
+
+    /// Where an image has pixels, neither a refusal nor the end of the requests
+    /// completes it: it waits out the block timeout like any other gap.
+    #[test]
+    fn an_empty_packet_an_image_needs_waits_for_the_block_timeout() {
+        let img = image(2048, 80);
+        for status in [None, Some(0x800C), Some(0x8011)] {
+            for size_y in [32, 0, 33] {
+                let mut block = spec(3, 64, 32);
+                block.size_y = size_y;
+                let mut datagrams = block_datagrams(&block, &img);
+                datagrams[4] = emptied(&datagrams[4], 4);
+                let (mut asm, _) = for_block(&block, None, true);
+                let t0 = Instant::now();
+                assert!(feed(&mut asm, &datagrams, t0).is_empty());
+                assert_eq!(due(&mut asm, t0 + 2 * MS), asks_for(&block, 4));
+                if let Some(status) = status {
+                    assert!(feed(&mut asm, &[refusal(status, 3, 4)], t0 + 2 * MS).is_empty());
+                }
+                for ms in 3..100 {
+                    assert!(poll(&mut asm, t0 + ms * MS).is_empty(), "{status:?} {ms}");
+                    due(&mut asm, t0 + ms * MS);
+                }
+                let out = poll(&mut asm, t0 + 102 * MS);
+                let missing = FrameStatus::Incomplete { missing_packets: 1 };
+                assert_eq!(out[0].status, missing, "{status:?}, Size Y {size_y}");
+            }
+        }
+    }
+
+    /// Once the trailer is in, an empty packet beyond its count does not take
+    /// the place of the one at the end.
+    #[test]
+    fn an_empty_packet_beyond_the_trailer_does_not_hide_the_one_at_the_end() {
+        let data = image(1080, 81);
+        for (name, block, payload_size) in blocks_of_unknown_size() {
+            let datagrams = with_empty_end(&block, &data);
+            let [leader, one, two, empty, trailer] = datagrams.as_slice() else {
+                panic!("five packets");
+            };
+            let beyond = emptied(empty, 9);
+            for order in [
+                [leader, one, empty, trailer, &beyond, two],
+                [leader, one, trailer, &beyond, empty, two],
+                [leader, one, &beyond, trailer, empty, two],
+            ] {
+                let order: Vec<Datagram> = order.into_iter().cloned().collect();
+                let case = format!("{name}, order {:?}", ids(&order));
+                let (mut asm, stats) = for_block(&block, payload_size, false);
+                let out = feed(&mut asm, &order, Instant::now());
+                assert_eq!(out.len(), 1, "{case}");
+                assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+                assert!(out[0].payload.as_ref() == data, "{case}");
+                assert_eq!(stats.snapshot().packets_ignored_malformed, 2, "{case}");
+            }
+        }
+    }
+
+    /// #255: an empty packet in the place of an image's last one is missing,
+    /// whatever the trailer's Size Y: at 0, or above the leader's, the leader's
+    /// height stands. Resend keeps asking, also when the answer is empty too.
+    #[test]
+    fn an_empty_packet_where_an_image_has_pixels_is_missing_in_any_order() {
+        const MONO16: u32 = 0x0110_0007;
+        for (size_y, resend) in [
+            (3, false),
+            (3, true),
+            (0, false),
+            (0, true),
+            (4, false),
+            (4, true),
+        ] {
+            let mut block = BlockSpec::image(3, 200, 3, MONO16, PACKET_SIZE);
+            block.size_y = size_y;
+            let img = image(1200, 73);
+            let mut datagrams = block_datagrams(&block, &img);
+            let whole = datagrams[3].clone();
+            datagrams[3] = emptied(&whole, 3);
+            for order in every_order(&datagrams) {
+                let case = format!("Size Y {size_y}, resend {resend}, order {:?}", ids(&order));
+                let (mut asm, stats) = for_block(&block, Some(1200), resend);
+                let t0 = Instant::now();
+                assert!(feed(&mut asm, &order, t0).is_empty(), "{case}");
+                if resend {
+                    assert_eq!(due(&mut asm, t0 + 2 * MS), asks_for(&block, 3), "{case}");
+                    assert!(feed(&mut asm, &datagrams[3..4], t0 + 3 * MS).is_empty());
+                    assert_eq!(due(&mut asm, t0 + 22 * MS), asks_for(&block, 3), "{case}");
+                    let out = feed(&mut asm, std::slice::from_ref(&whole), t0 + 23 * MS);
+                    assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+                    assert!(out[0].payload.as_ref() == img, "{case}");
+                    assert_eq!(stats.snapshot().packets_ignored_malformed, 2, "{case}");
+                } else {
+                    let out = poll(&mut asm, t0 + 100 * MS);
+                    let status = FrameStatus::Incomplete { missing_packets: 1 };
+                    assert_eq!(out[0].status, status, "{case}");
+                    assert_eq!(stats.snapshot().packets_ignored_malformed, 1, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The two frames of #255 at their own sizes: the fake camera's 640 × 480
+    /// `Mono8`, and the `Mono16` one a FLIR Blackfly S user received as complete
+    /// with its 68 full packets, 609 552 of 614 400 bytes.
+    #[test]
+    fn the_frames_of_issue_255_are_not_complete() {
+        for (format, packet_size, last) in [(MONO8, 1500, 210), (0x0110_0007, 9000, 69)] {
+            for resend in [false, true] {
+                let block = BlockSpec::image(2, 640, 480, format, packet_size);
+                let img = image(image_size(format, 640, 480), 74);
+                let mut datagrams = block_datagrams(&block, &img);
+                let whole = datagrams[last].clone();
+                assert_eq!(datagrams.len(), last + 2);
+                datagrams[last] = emptied(&whole, last as u32);
+                let (mut asm, _) = for_block(&block, Some(img.len()), resend);
+                let t0 = Instant::now();
+                assert!(feed(&mut asm, &datagrams, t0).is_empty());
+                if resend {
+                    let asked = due(&mut asm, t0 + 2 * MS);
+                    assert_eq!(asked, asks_for(&block, last as u32));
+                    let out = feed(&mut asm, &[whole], t0 + 3 * MS);
+                    assert_eq!(out[0].status, FrameStatus::Complete);
+                    assert!(out[0].payload.as_ref() == img);
+                } else {
+                    let out = poll(&mut asm, t0 + 100 * MS);
+                    let status = FrameStatus::Incomplete { missing_packets: 1 };
+                    assert_eq!(out[0].status, status);
+                }
+            }
+        }
+    }
+
+    /// The empty packet at the end hides no other loss, and is not one itself.
+    #[test]
+    fn a_packet_lost_before_an_empty_end_is_the_only_one_missing() {
+        let data = image(1080, 75);
+        let mut fewer_lines = spec(3, 540, 4);
+        fewer_lines.size_y = 2;
+        let mut blocks = blocks_of_unknown_size();
+        blocks.push(("fewer lines", fewer_lines, None));
+        for (name, block, payload_size) in blocks {
+            let mut datagrams = with_empty_end(&block, &data);
+            datagrams.remove(1);
+            for order in every_order(&datagrams) {
+                let case = format!("{name}, order {:?}", ids(&order));
+                let (mut asm, stats) = for_block(&block, payload_size, false);
+                let t0 = Instant::now();
+                assert!(feed(&mut asm, &order, t0).is_empty(), "{case}");
+                let out = poll(&mut asm, t0 + 100 * MS);
+                let status = FrameStatus::Incomplete { missing_packets: 1 };
+                assert_eq!(out[0].status, status, "{case}");
+                assert_eq!(out[0].expected_size, Some(1080), "{case}");
+                assert_eq!(stats.snapshot().packets_missing, 1, "{case}");
+            }
         }
     }
 

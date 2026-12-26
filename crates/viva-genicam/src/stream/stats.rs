@@ -61,7 +61,10 @@ pub struct StreamStats {
     /// there were.
     pub packets_missing: u64,
     /// Datagrams that are not GVSP, and data packets that place nothing:
-    /// packet id 0, or no data.
+    /// packet id 0, or no data. An empty data packet right after the last
+    /// pixels of a plain image is not counted. One at the end of a block whose
+    /// size nothing gives is, though the frame may be complete: it may lack
+    /// that packet's data.
     pub packets_ignored_malformed: u64,
     /// Packets of a format or payload type the engine does not assemble.
     pub packets_ignored_unsupported: u64,

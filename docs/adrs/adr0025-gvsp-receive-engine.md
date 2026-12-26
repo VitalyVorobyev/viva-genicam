@@ -290,18 +290,11 @@ to count as a short one, so it could pass as the block's last packet: the frame
 completed without that packet's data, and resend never asked for it. It is now
 ignored, counted in `packets_ignored_malformed`, and its gap stays open: resend
 asks for the packet, or the block closes `Incomplete`. It still ends the wait
-for a leader sent early. One empty packet is accepted: the one right after a
-full last packet, where the data already placed is all the block announces —
-the leader's geometry, or `PayloadSize` for a payload with chunks — because it
-leaves nothing out. The case was reproduced on the fake camera. A FLIR Blackfly
-S once gave its user a frame reported complete with 609,552 of its 614,400
-bytes, exactly its 68 full packets without the last; an empty packet would
-explain it, but there is no capture. Whether some camera ends a block that is
-shorter than announced with an empty packet is open (backlog SR-35).
-
-Where the data ends, the leader says, so an empty packet that arrives before it
-waits for it, and is accepted or ignored then (Codex review of #267). The
-outcome no longer depends on the order of arrival.
+for a leader sent early. The case was reproduced on the fake camera. A FLIR
+Blackfly S once gave its user a frame reported complete with 609,552 of its
+614,400 bytes, exactly its 68 full packets without the last; an empty packet
+would explain it, but there is no capture. Which empty packets are accepted is
+the SR-35 amendment below.
 
 **2026-12-26 amendment (SR-36, #255):** a trailer whose packet id was too low
 completed a frame without its last packets: its id less one was taken as the
@@ -354,3 +347,36 @@ trailer's count stands otherwise:
 What remains is a camera that sends a plain image in a format we name, reports
 a Size Y it did not deliver, and fills its last packet exactly. Its frame is
 incomplete, and the log says so once and asks for a report (backlog SR-36).
+
+**2026-12-26 amendment (SR-35, #255):** 0.14.0 accepted an empty data packet
+only where the packets before it held all the bytes announced, by the leader's
+geometry or `PayloadSize`. A block that delivers less, such as a variable-height
+frame or event data, was incomplete if it ended with one (Codex review of
+#268). No camera has been seen to end a block so; what follows is reasoning.
+
+**The rule.** An empty data packet is never an arrival. Once the trailer is in,
+a block whose last data packet came empty is whole without it, unless a plain
+image has pixels there (`BlockInFlight::last_needed`). That is judged when
+everything else is in, so the order of arrival does not matter. Completion, the
+missing count and the expected size use this one answer.
+
+- **A plain image** has pixels there if the full packets before the empty one do
+  not hold it. Its lines are the trailer's Size Y, with the certainty rules of
+  SR-36. Where Size Y is 0 or above the leader's height, the leader's height is
+  used: the one frame suspected of this fault was a plain `Mono16` image, we do
+  not know what a Blackfly S writes in Size Y, and 0.14.0 was as strict. Without
+  an empty packet such a block still completes at the trailer's count.
+- **Any other block** (event data, chunks, vendor and unnamed formats, an image
+  above `PayloadSize`) has no size to hold the packet against. Refusing it would
+  cost a camera that ends its blocks this way every such frame; accepting it
+  wrongly costs what it did before #256. So it is accepted, but not before
+  resend had its chance: with resend on, the packet is asked for like any other,
+  and its data is used if it comes. The block is held only while resend can
+  still bring it (`ResendState::may_bring`): it completes as soon as the camera
+  sends the packet empty again or refuses it, or when the last request has had
+  its time or the budget is spent. The price for such a camera is a round trip
+  per block, or about 60 ms with the default retries if it never answers; the
+  block timeout still bounds it. With resend off the block completes at once.
+
+An empty packet accepted without a known size is still counted in
+`packets_ignored_malformed`, so a complete frame that lacks data leaves a trace.

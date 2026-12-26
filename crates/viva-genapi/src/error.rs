@@ -104,7 +104,8 @@ pub enum GenApiError {
     /// to change first. See ADR-0018 and backlog GA-06.
     #[error("node {name} is locked by {locked_by}")]
     Locked {
-        /// The node whose write was refused.
+        /// The node that is locked: the feature written, or one it takes its
+        /// value from.
         name: String,
         /// The feature named by this node's `pIsLocked`.
         locked_by: String,

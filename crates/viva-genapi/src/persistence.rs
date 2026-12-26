@@ -619,10 +619,13 @@ impl NodeMap {
         ) {
             return Ok(false);
         }
-        if !self.is_available(selector, io)? {
+        if !self.is_implemented(selector, io)? {
             return Ok(false);
         }
-        Ok(self.locked_by(selector, io)?.is_none())
+        match self.available_path(selector, io, Err)? {
+            Some(path) => Ok(self.lock_on(&path, io)?.is_none()),
+            None => Ok(false),
+        }
     }
 
     /// The entries a save iterates a selector over: an enumeration's
@@ -671,14 +674,14 @@ impl NodeMap {
             Ok(false) => return Err("not implemented".into()),
             Err(err) => return Err(format!("pIsImplemented: {err}")),
         }
-        match self.is_available(name, io) {
-            Ok(true) => {}
-            Ok(false) => return Err("not available".into()),
+        let path = match self.available_path(name, io, Err) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Err("not available".into()),
             Err(err) => return Err(format!("pIsAvailable: {err}")),
-        }
-        match self.locked_by(name, io) {
+        };
+        match self.lock_on(&path, io) {
             Ok(None) => {}
-            Ok(Some(provider)) => return Err(format!("locked by {provider}")),
+            Ok(Some((_, provider))) => return Err(format!("locked by {provider}")),
             Err(err) => return Err(format!("pIsLocked: {err}")),
         }
         let value = match self.node(name) {

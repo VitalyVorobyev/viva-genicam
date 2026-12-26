@@ -3083,6 +3083,37 @@ mod tests {
         assert!(model.ignored().is_empty(), "{:?}", model.ignored());
     }
 
+    /// GenICam Standard v2.1.1 §2.8.6: an entry takes every element of its
+    /// `<StructReg>` it does not declare itself, `<pIsImplemented>`,
+    /// `<pIsAvailable>` and `<pIsLocked>` included; one it declares wins.
+    #[test]
+    fn a_struct_entry_takes_its_predicates_from_itself_or_its_struct_reg() {
+        let model = parse_fragment(
+            r#"<StructReg Comment="R">
+                 <Address>0x10</Address><Length>4</Length><AccessMode>RW</AccessMode>
+                 <pIsAvailable>RegAvail</pIsAvailable><pIsLocked>RegLock</pIsLocked>
+                 <StructEntry Name="Inherits"><Bit>0</Bit></StructEntry>
+                 <StructEntry Name="Own">
+                   <pIsImplemented>OwnImpl</pIsImplemented><pIsAvailable>OwnAvail</pIsAvailable>
+                   <Bit>1</Bit>
+                 </StructEntry>
+               </StructReg>"#,
+        );
+        let predicates = |name: &str| match model.nodes.iter().find(|n| n.name() == name) {
+            Some(NodeDecl::Integer { predicates, .. }) => predicates.clone(),
+            other => panic!("{name}: {other:?}"),
+        };
+        let inherits = predicates("Inherits");
+        assert_eq!(inherits.p_is_implemented, None);
+        assert_eq!(inherits.p_is_available.as_deref(), Some("RegAvail"));
+        assert_eq!(inherits.p_is_locked.as_deref(), Some("RegLock"));
+        let own = predicates("Own");
+        assert_eq!(own.p_is_implemented.as_deref(), Some("OwnImpl"));
+        assert_eq!(own.p_is_available.as_deref(), Some("OwnAvail"));
+        assert_eq!(own.p_is_locked.as_deref(), Some("RegLock"));
+        assert!(model.ignored().is_empty(), "{:?}", model.ignored());
+    }
+
     /// GA-14: `<Streamable>` on every node kind that GenICam Standard v2.1.1
     /// §3.2 gives a Streamable default — the numeric, symbolic and string
     /// features, the register types and the struct entries. `No`, an absent

@@ -1361,3 +1361,84 @@ fn a_float_reports_its_increment() {
     nodemap.set_float("Exposure", 61.0, &io).expect("write");
     assert_eq!(io.writes_to(0x100), vec![61.0f64.to_le_bytes().to_vec()]);
 }
+
+// ── <StructEntry> predicates ────────────────────────────────────────────────
+
+/// An inquiry register whose bits say whether a second register's field is
+/// implemented and available, as the version entries of some cameras do (GenICam Standard v2.1.1 §2.8.6: an
+/// entry is a node of its own, with the predicates it declares). `Guarded`
+/// declares them on the entry; `Shared` on its `<StructReg>`.
+const STRUCT_ENTRY_PREDICATES_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <StructReg Comment="Inq">
+    <Address>0x800</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort>
+    <Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess>
+    <StructEntry Name="Impl"><Bit>0</Bit></StructEntry>
+    <StructEntry Name="Avail"><Bit>1</Bit></StructEntry>
+    <StructEntry Name="Lock"><Bit>2</Bit></StructEntry>
+  </StructReg>
+  <StructReg Comment="Guarded">
+    <Address>0x810</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort>
+    <Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess>
+    <StructEntry Name="Guarded">
+      <pIsImplemented>Impl</pIsImplemented><pIsAvailable>Avail</pIsAvailable><pIsLocked>Lock</pIsLocked>
+      <LSB>0</LSB><MSB>7</MSB>
+    </StructEntry>
+  </StructReg>
+  <StructReg Comment="Shared">
+    <Address>0x820</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort>
+    <Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess>
+    <pIsAvailable>Avail</pIsAvailable>
+    <StructEntry Name="Shared"><LSB>0</LSB><MSB>7</MSB></StructEntry>
+  </StructReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn a_struct_entrys_own_predicates_gate_its_availability_and_writes() {
+    let mut nodemap = nodemap(STRUCT_ENTRY_PREDICATES_XML);
+    let io = MemIo::default();
+
+    // 0b000: not implemented.
+    io.device_sets(0x800, &0u32.to_le_bytes());
+    assert!(!nodemap.is_implemented("Guarded", &io).unwrap());
+    assert!(!nodemap.is_available("Guarded", &io).unwrap());
+
+    // 0b001: implemented, not available.
+    io.device_sets(0x800, &1u32.to_le_bytes());
+    assert!(nodemap.is_implemented("Guarded", &io).unwrap());
+    assert!(!nodemap.is_available("Guarded", &io).unwrap());
+    assert!(matches!(
+        nodemap.set_integer("Guarded", 9, &io),
+        Err(GenApiError::Unavailable(_))
+    ));
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+
+    // 0b011: available, writable.
+    io.device_sets(0x800, &3u32.to_le_bytes());
+    assert!(nodemap.is_available("Guarded", &io).unwrap());
+    nodemap.set_integer("Guarded", 9, &io).expect("write");
+    assert_eq!(io.writes_to(0x810).len(), 1);
+
+    // 0b111: locked by `Lock`.
+    io.device_sets(0x800, &7u32.to_le_bytes());
+    assert!(matches!(
+        nodemap.set_integer("Guarded", 10, &io),
+        Err(GenApiError::Locked { .. })
+    ));
+}
+
+#[test]
+fn a_struct_entry_without_predicates_takes_its_struct_regs() {
+    let mut nodemap = nodemap(STRUCT_ENTRY_PREDICATES_XML);
+    let io = MemIo::default();
+    io.device_sets(0x800, &1u32.to_le_bytes());
+    assert!(!nodemap.is_available("Shared", &io).unwrap());
+    assert!(matches!(
+        nodemap.set_integer("Shared", 1, &io),
+        Err(GenApiError::Unavailable(_))
+    ));
+    io.device_sets(0x800, &3u32.to_le_bytes());
+    assert!(nodemap.is_available("Shared", &io).unwrap());
+    nodemap.set_integer("Shared", 1, &io).expect("write");
+}

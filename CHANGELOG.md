@@ -49,6 +49,9 @@ release opens with what to read before upgrading.
 - **A `<Float>`'s `<Inc>` and `<pInc>` are read.** `FeatureState::range` reports
   the increment, and `Node::inc` returns it; it is not verified on writing
   (§2.8.9). `NodeDecl::Float` and `FloatNode` gain `inc` and `p_inc`.
+- **A `<StructEntry>` honours `<pIsImplemented>`, `<pIsAvailable>` and
+  `<pIsLocked>`.** Its own, else its `<StructReg>`'s (§2.8.6): they were read
+  past, so an unavailable entry reported itself available and accepted writes.
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257

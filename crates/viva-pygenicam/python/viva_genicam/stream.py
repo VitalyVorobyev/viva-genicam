@@ -74,13 +74,15 @@ class FrameStream:
     that controls the camera does.
     """
 
-    __slots__ = ("_native", "_camera", "_started", "_controls")
+    __slots__ = ("_native", "_camera", "_started", "_controls", "_packet_size")
 
     def __init__(self, native: Any, camera: Any, controls: bool = True) -> None:
         self._native = native
         self._camera = camera
         self._started = False
         self._controls = controls
+        # Kept here: the native stream cannot be read while a thread waits in it.
+        self._packet_size = native.packet_size
 
     def __enter__(self) -> "FrameStream":
         if self._controls:
@@ -128,6 +130,14 @@ class FrameStream:
     def stats(self) -> StreamStats:
         """The stream's counters so far."""
         return StreamStats.from_dict(self._native.stats())
+
+    @property
+    def packet_size(self) -> Optional[int]:
+        """The GVSP packet size the stream receives, in bytes
+        (``GevSCPSPacketSize``). It can be less than the size asked for: the
+        camera may clamp it, and the path probe lowers it to what the network
+        carries. ``None`` on USB3 Vision."""
+        return self._packet_size
 
     def close(self) -> None:
         self._native.close()

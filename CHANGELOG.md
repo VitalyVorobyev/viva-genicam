@@ -17,6 +17,16 @@ release opens with what to read before upgrading.
   Python now has them too, so a program can find a camera by its serial number
   without opening it. `FakeGigeCamera` has the values it reports as `SERIAL`,
   `USER_NAME` and `VERSION` ([#257]).
+- **`StreamOptions::probe` and Python's `stream(probe=...)`.** The packet-size
+  path probe can now be turned off for `Camera::open_stream` and from Python,
+  as it already could on a `StreamBuilder`. A caller that sets a size its
+  network is known to carry then asks the camera for no test packet and keeps
+  that size ([#259]).
+- **`FrameStream.packet_size` in Python** is the packet size the stream got,
+  which is smaller than the size asked for when the camera clamps it or the
+  probe lowers it ([#259]).
+- **`FakeGigeCamera(max_on_wire=...)` in Python** drops stream packets larger
+  than a size, as a network path narrower than both ends does ([#259]).
 
 ### Fixed
 
@@ -25,9 +35,14 @@ release opens with what to read before upgrading.
   missing that packet's data was reported complete and `to_numpy()` failed on
   it. It now counts in `packets_ignored_malformed`, and with resend on the
   packet is asked for again ([#256]).
+- **A GigE stream no longer starts with frames sent before it was open.** A
+  camera still sending an earlier acquisition could fill the new stream's
+  socket while it was being set up. The packet-size probe threw that away as a
+  side effect, but it does not run for a size of 1500 bytes or less ([#259]).
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257
+[#259]: https://github.com/VitalyVorobyev/viva-genicam/pull/259
 
 ## Releases
 

@@ -542,6 +542,7 @@ class Camera:
         resend: bool = True,
         deliver_incomplete: bool = False,
         monitor: bool = False,
+        probe: bool = True,
     ) -> FrameStream:
         """Open a frame stream (context-manager yielding ``Frame`` objects).
 
@@ -550,10 +551,16 @@ class Camera:
         (``"en0"``, or a GUID on Windows); omit it to let the OS pick the
         interface that routes to the camera.
 
-        Packet size: default leaves the camera's ``GevSCPSPacketSize`` alone;
-        ``auto_packet_size=True`` sets it from the NIC MTU and path-probes;
-        ``packet_size=N`` writes an explicit ceiling. Pass at most one of
-        ``auto_packet_size`` and ``packet_size``.
+        Packet size: default starts from the camera's own
+        ``GevSCPSPacketSize``; ``auto_packet_size=True`` sets it from the NIC
+        MTU; ``packet_size=N`` writes an explicit ceiling. Pass at most one of
+        ``auto_packet_size`` and ``packet_size``. The camera may clamp a size
+        written to it, and a size above 1500 bytes is then path-probed with
+        GVSP test packets, which can lower it to what the network path carries
+        and never raise it. ``probe=False`` skips the probe and asks the camera
+        for no test packet: use it only for a size the network is known to
+        carry, as a narrower path completes no frame. The stream's
+        ``packet_size`` is the size it got.
 
         ``destination_port`` receives on a fixed UDP port, for a firewall that
         admits only it; by default the OS picks a free one.
@@ -584,6 +591,7 @@ class Camera:
             resend,
             deliver_incomplete,
             monitor,
+            probe,
         )
         return FrameStream(native, self, controls=not monitor)
 

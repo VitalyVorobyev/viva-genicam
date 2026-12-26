@@ -15,9 +15,16 @@ use crate::chunks::ChunkData;
 #[non_exhaustive]
 pub enum FrameStatus {
     /// Every packet arrived and the device reported success.
+    ///
+    /// On GigE Vision that is every data packet the trailer counts, and for a
+    /// plain image also those its pixels need beyond that count, unless a
+    /// short packet ended the data. The payload can still be smaller than
+    /// `width` × `height` pixels: see [`Frame::delivered_height`].
     Complete,
     /// The trailer arrived; `missing_packets` packets (the leader among them,
-    /// if it was lost) did not. Their bytes in the payload are zero.
+    /// if it was lost, and those a plain image needs beyond the trailer's
+    /// count) did not. Their bytes are zero in the payload, which ends with
+    /// the last packet that arrived.
     Incomplete {
         /// Packets that never arrived.
         missing_packets: u32,

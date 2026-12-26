@@ -64,8 +64,9 @@ module:
   - blocks leave **in the order they started**: a complete block waits behind
     an older open one;
   - completion needs the leader, the trailer and every data packet up to the
-    one the trailer names, in any order. An early trailer only records the
-    count; a repeated leader is a duplicate;
+    one the trailer names, in any order; a plain image also needs those its
+    pixels take beyond it (2026-12-26 amendment, SR-36). An early trailer only
+    records the count; a repeated leader is a duplicate;
   - the **stride is `packet size − 20 − 8 − header length`**, the header length
     (8 or 20) taken from each packet;
   - the frame **buffer is allocated once** — at `PayloadSize` when the stream
@@ -297,3 +298,59 @@ S once gave its user a frame reported complete with 609,552 of its 614,400
 bytes, exactly its 68 full packets without the last; an empty packet would
 explain it, but there is no capture. Whether some camera ends a block that is
 shorter than announced with an empty packet is open (backlog SR-35).
+
+Where the data ends, the leader says, so an empty packet that arrives before it
+waits for it, and is accepted or ignored then (Codex review of #267). The
+outcome no longer depends on the order of arrival.
+
+**2026-12-26 amendment (SR-36, #255):** a trailer whose packet id was too low
+completed a frame without its last packets: its id less one was taken as the
+last data packet, and nothing beyond it was missed. *Reported*: seen on the fake
+camera only; its reporter, who uses a FLIR Blackfly S, has not seen a camera do
+it. *Inferred*: everything below, from the code, the captures and records this
+project has, and arithmetic.
+
+**The rule.** The last data packet of a block is the one the trailer counts, or
+the last one a plain image's pixels need, if that is later and no short packet
+ended the data before it (`BlockInFlight::last_data_packet`). Everything that
+asks how far a block goes uses that one answer: completion, the missing count,
+the expected size, the resend budget, and which packets are out of range. Once
+every packet the trailer counts is in, the ones beyond are gaps like any other,
+asked for with the same delay, retries and budget. Data beyond the trailer's id
+that the image needs is used, before or after the trailer.
+
+A wrong refusal costs a camera every frame, and a missed one costs what it
+always did, so the pixels are counted only where they are certain, and the
+trailer's count stands otherwise:
+
+- **A short last packet ends the data.** Data can only follow a full packet; a
+  packet after a short one is a stride mismatch already. So a block that ends
+  with a short packet completes as sent, whatever its geometry says. This is
+  what protects a camera whose blocks are smaller than they claim for a reason
+  we do not know, such as compression under a plain format's code, or one
+  interlaced field under the frame's height: it is refused only for a block
+  whose data fills its last packet exactly, or that has no data at all.
+- **Payload type.** A plain image only: with chunks (`0x4001`, `0x0005`) the
+  image is one part of the block. The Manta G-125B's chunk blocks and the
+  Micro-Epsilon scanner's profiles are of these types.
+- **Format.** Only one `viva-pfnc` names, so no vendor code and no code whose
+  depth is all we know; and not event data, whose leader fields are not
+  geometry (a captured LUCID TRT009S-E block: Size Y 64,000 in the leader and
+  824 in the trailer, whose packet id counts one data packet).
+- **Height.** The trailer's Size Y, which is what a variable-height frame
+  delivered. At 0, where a camera does not fill it or the trailer is too short
+  to hold it, a full frame and a short one look alike. Above the leader's
+  height, one of the two is wrong and nothing says which. Neither is checked.
+- **Bytes.** ⌈pixels × bits / 8⌉, with no padding and no completed packing
+  group. The Manta declares no padding at an odd width in `Mono12Packed` and
+  leaves the last group unfinished; whether a camera that declares padding
+  sends it after the last line, or counts the group into the line, is open
+  (PX-05). The cost: where padding fills whole packets, their loss under a low
+  trailer is not noticed.
+- **`PayloadSize`.** An image larger than it is not what the camera says it
+  sends; without it, one larger than the 256 MiB estimate cap cannot be
+  assembled.
+
+What remains is a camera that sends a plain image in a format we name, reports
+a Size Y it did not deliver, and fills its last packet exactly. Its frame is
+incomplete, and the log says so once and asks for a report (backlog SR-36).

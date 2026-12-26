@@ -55,15 +55,18 @@ pub struct StreamStats {
     pub packets_received: u64,
     /// Packets received more than once.
     pub packets_duplicate: u64,
-    /// Packets never received, of frames closed incomplete. A lower bound when
-    /// a trailer is missing, since the trailer is what says how many there were.
+    /// Packets never received, of frames closed incomplete: of those the
+    /// trailer counts, and those a plain image needs beyond that count. A lower
+    /// bound when a trailer is missing, since the trailer is what says how many
+    /// there were.
     pub packets_missing: u64,
     /// Datagrams that are not GVSP, and data packets that place nothing:
     /// packet id 0, or no data.
     pub packets_ignored_malformed: u64,
     /// Packets of a format or payload type the engine does not assemble.
     pub packets_ignored_unsupported: u64,
-    /// Data packets beyond the end of the frame buffer.
+    /// Data packets beyond the end of the frame: past the trailer's count and
+    /// what the image needs, or past the frame buffer.
     pub packets_ignored_out_of_range: u64,
     /// Packets for a block already closed or older than the ones in flight.
     pub packets_ignored_late: u64,
@@ -133,7 +136,7 @@ pub(crate) enum IgnoredPacket {
     Malformed,
     /// A packet format or payload type the engine does not assemble.
     Unsupported,
-    /// A data packet beyond the end of the frame buffer.
+    /// A data packet beyond the end of the frame or its buffer.
     OutOfRange,
     /// For a block already closed, or older than the blocks in flight.
     Late,

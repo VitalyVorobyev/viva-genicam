@@ -22,6 +22,8 @@
 //!   ([`ResendState::unavailable`]).
 //!
 //! A lost trailer is never asked for: nothing after it says it is missing.
+//! Data packets missing beyond a trailer whose id is too low are named by the
+//! assembler ([`ResendState::beyond_trailer`]).
 
 use std::time::{Duration, Instant};
 
@@ -102,6 +104,8 @@ pub(crate) struct ResendState {
     asked: u64,
     /// The budget is spent: no further requests for this block.
     spent: bool,
+    /// [`Self::beyond_trailer`] has opened its gaps.
+    beyond_trailer: bool,
 }
 
 /// What [`ResendState::due`] did.
@@ -173,6 +177,36 @@ impl ResendState {
             last.last = last.last.min(id.saturating_sub(1));
         }
         self.frontier = self.frontier.min(id.saturating_add(1));
+    }
+
+    /// The block goes on past its trailer, packet `trailer` (SR-36), without
+    /// the packets `missing`, in ascending order: ask for them from `due` on,
+    /// in the same way as any others. Only the first call opens gaps.
+    pub(super) fn beyond_trailer(
+        &mut self,
+        trailer: u32,
+        missing: impl Iterator<Item = u32>,
+        due: Instant,
+    ) {
+        if std::mem::replace(&mut self.beyond_trailer, true) {
+            return;
+        }
+        // An id below the frontier is in a gap already, or was answered as
+        // unavailable. Only the trailer's own, which is a data packet's too,
+        // passed for arrived.
+        let frontier = self.frontier;
+        for id in missing.filter(|id| *id == trailer || *id >= frontier) {
+            match self.gaps.last_mut() {
+                Some(gap) if gap.last + 1 == id && gap.requests == 0 => gap.last = id,
+                _ => self.gaps.push(Gap {
+                    first: id,
+                    last: id,
+                    requests: 0,
+                    due: Some(due),
+                }),
+            }
+            self.frontier = self.frontier.max(id.saturating_add(1));
+        }
     }
 
     /// The camera answered `answer` for packet `id`. Returns how many packets
@@ -363,6 +397,28 @@ mod tests {
         assert!(!state.arrived(4, t0 + 3 * MS, DEFAULT_RESEND_DELAY));
         assert!(state.arrived(6, t0 + 3 * MS, DEFAULT_RESEND_DELAY));
         assert_eq!(due(&mut state, t0 + 22 * MS, 100), vec![(7, 9)]);
+    }
+
+    /// Beyond a trailer whose id is too low, the trailer's own id is missing
+    /// as a data packet. A gap that a later packet opened keeps its requests,
+    /// and a repeated call changes nothing.
+    #[test]
+    fn packets_beyond_the_trailer_are_asked_for_once_each() {
+        let mut state = ResendState::default();
+        let t0 = Instant::now();
+        for id in 0..=4 {
+            state.arrived(id, t0, DEFAULT_RESEND_DELAY);
+        }
+        state.trailer(4);
+        // Data packet 7 opens 5..=6, which is asked for.
+        state.arrived(7, t0, DEFAULT_RESEND_DELAY);
+        assert_eq!(due(&mut state, t0 + 2 * MS, 100), vec![(5, 6)]);
+        for _ in 0..2 {
+            state.beyond_trailer(4, [4, 5, 6, 8, 9].into_iter(), t0 + 5 * MS);
+        }
+        assert_eq!(due(&mut state, t0 + 5 * MS, 100), vec![(4, 4), (8, 9)]);
+        assert_eq!(due(&mut state, t0 + 22 * MS, 100), vec![(5, 6)]);
+        assert!(state.arrived(4, t0 + 23 * MS, DEFAULT_RESEND_DELAY));
     }
 
     /// Each gap is asked for at most three times, 20 ms apart.

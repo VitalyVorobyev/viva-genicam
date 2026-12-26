@@ -13,7 +13,9 @@
 //! - **Completion** needs the leader, the trailer and every data packet the
 //!   trailer accounts for, in any order. A trailer that arrives early only
 //!   records how many packets there are; a data packet that carries no data
-//!   is not an arrival, except right after the last of the data.
+//!   is not an arrival, except right after the last of the data. A plain image
+//!   whose pixels need more packets than the trailer counts needs those too
+//!   ([`BlockInFlight::last_data_packet`]).
 //! - **Inactivity timeout.** A block closes incomplete when nothing has arrived
 //!   for it for the block timeout (default [`DEFAULT_BLOCK_TIMEOUT`]), counted
 //!   from its **last** packet — a slow transfer with small gaps completes.
@@ -44,6 +46,7 @@ use viva_gige::{
     PacketBitmap, has_extended_chunks, is_chunk_data_payload, is_image_payload, parse_header,
     parse_packet_ref,
 };
+use viva_pfnc::PixelFormat;
 
 use crate::frame::FrameStatus;
 
@@ -90,6 +93,35 @@ fn geometry_size(image: &viva_gige::ImageLeader) -> usize {
         .saturating_mul(u64::from(image.height))
         .saturating_add(u64::from(image.padding_y));
     usize::try_from(total).unwrap_or(usize::MAX)
+}
+
+/// Data packets of `stride` bytes that an image of `lines` lines needs, by its
+/// pixels alone; `None` where they do not say.
+///
+/// A block is refused on this number, so it never asks for a byte a camera may
+/// leave out. Declared padding is not counted, nor the rest of a packing group
+/// the image ends inside: an Allied Vision Manta G-125B sends
+/// ⌈pixels × 12 / 8⌉ bytes. A format without a name here may be compressed,
+/// and event data has no geometry ([`PixelFormat::image_bytes`]).
+fn image_packets(
+    leader: &LeaderInfo,
+    lines: u32,
+    stride: usize,
+    config: &AssemblyConfig,
+) -> Option<u32> {
+    let format = PixelFormat::from_code(leader.pixel_format);
+    if matches!(format, PixelFormat::Unknown(_)) {
+        return None;
+    }
+    format.image_bytes(leader.width, lines)?;
+    let bits = u128::from(leader.width) * u128::from(lines) * u128::from(format.bits_per_pixel()?);
+    let bytes = usize::try_from(bits.div_ceil(8)).ok()?;
+    // A block larger than `PayloadSize` is not what the camera says it sends,
+    // and one larger than the buffer may grow to cannot be assembled.
+    if bytes > config.payload_size.unwrap_or(ESTIMATE_CAP) {
+        return None;
+    }
+    u32::try_from(bytes.div_ceil(stride.max(1))).ok()
 }
 
 /// Where frame buffers come from.
@@ -202,6 +234,13 @@ struct BlockInFlight {
     /// Set when the leader names a payload type that is not assembled.
     unsupported: bool,
     trailer: Option<TrailerInfo>,
+    /// Data packets the pixels of a plain image need, from the leader's
+    /// geometry and the trailer's Size Y; 0 until both are in, and where they
+    /// do not give the size.
+    image_packets: u32,
+    /// An empty data packet that came before the leader, which alone says
+    /// whether it leaves data out.
+    undecided_empty: Option<GvspHeader>,
     buffer: Vec<u8>,
     /// The size the buffer was given before any packet arrived: `PayloadSize`
     /// or the leader's geometry, whichever is larger; 0 when neither is known.
@@ -219,6 +258,49 @@ struct BlockInFlight {
     /// is not yet disproved: `(packet id, length, stride)`.
     short_packet: Option<(u32, usize, usize)>,
     resolved: Option<Resolution>,
+}
+
+impl BlockInFlight {
+    /// Id of the block's last data packet; `None` before the trailer.
+    ///
+    /// It is the one the trailer counts, or the last one a plain image's
+    /// pixels need if that is later: the trailer's packet id is then too low
+    /// (SR-36). A short packet ends the data, though, wherever it is, so an
+    /// image that stops with one has no packets missing after it.
+    fn last_data_packet(&self) -> Option<u32> {
+        let counted = self.trailer.as_ref()?.last_payload_id;
+        let last = match self.short_packet {
+            Some((id, ..)) if id < self.image_packets => id,
+            _ => self.image_packets,
+        };
+        Some(counted.max(last))
+    }
+
+    /// Work out [`Self::image_packets`] once the leader and the trailer are in.
+    ///
+    /// The trailer's Size Y is the height the block delivered. At 0 (a camera
+    /// that does not fill it, or a trailer too short to hold it) or above the
+    /// leader's, the height is not known, and the trailer's count stands.
+    fn size_image(&mut self, config: &AssemblyConfig) {
+        let (Some(leader), Some(trailer), Some(payload_type)) =
+            (&self.leader, &self.trailer, self.leader_payload_type)
+        else {
+            return;
+        };
+        if !is_image_payload(payload_type)
+            || has_extended_chunks(payload_type)
+            || !(1..=leader.height).contains(&trailer.size_y)
+        {
+            return;
+        }
+        let header_len = if self.extended_ids {
+            GVSP_EXTENDED_HEADER_SIZE
+        } else {
+            GVSP_HEADER_SIZE
+        };
+        let stride = payload_stride(config.packet_size, header_len);
+        self.image_packets = image_packets(leader, trailer.size_y, stride, config).unwrap_or(0);
+    }
 }
 
 /// Where a packet's block stands relative to the blocks already seen.
@@ -289,6 +371,7 @@ struct Warned {
     size_mismatch: bool,
     out_of_range: bool,
     unsupported: bool,
+    short_image: bool,
 }
 
 /// How a GVSP status that answers a resend request is acted on, or `None`
@@ -442,18 +525,20 @@ impl Assembler {
         let arrived = match content {
             Content::Leader(leader) => {
                 self.on_leader(index, leader);
+                if let Some(empty) = self.in_flight[index].undecided_empty.take()
+                    && self.on_payload(index, &empty, &[])
+                {
+                    self.track_arrival(index, empty.packet_id, false, now);
+                }
                 true
             }
             Content::Payload(data) => self.on_payload(index, &header, data),
-            Content::Trailer(trailer) => {
-                self.on_trailer(index, &header, trailer);
-                true
-            }
+            Content::Trailer(trailer) => self.on_trailer(index, &header, trailer),
         };
         if arrived {
             self.track_arrival(index, header.packet_id, is_trailer, now);
         }
-        self.try_complete(index);
+        self.try_complete(index, now);
         self.emit(out);
     }
 
@@ -513,6 +598,7 @@ impl Assembler {
             if block.resolved.is_some() {
                 continue;
             }
+            let last_data_packet = block.last_data_packet();
             let Some(resend) = block.resend.as_mut() else {
                 continue;
             };
@@ -524,8 +610,8 @@ impl Assembler {
             let stride = payload_stride(packet_size, header_len).max(1);
             // Leader, data packets and trailer: from the trailer once it has
             // come, else from the buffer, else from what has been seen.
-            let packets = match &block.trailer {
-                Some(t) => u64::from(t.last_payload_id) + 2,
+            let packets = match last_data_packet {
+                Some(last) => u64::from(last) + 2,
                 None if !block.buffer.is_empty() => block.buffer.len().div_ceil(stride) as u64 + 2,
                 None => u64::from(resend.frontier()) + 1,
             };
@@ -669,6 +755,8 @@ impl Assembler {
             leader_payload_type: None,
             unsupported: false,
             trailer: None,
+            image_packets: 0,
+            undecided_empty: None,
             planned: buffer.len(),
             announced: self.config.payload_size.unwrap_or(0),
             buffer,
@@ -741,6 +829,7 @@ impl Assembler {
                 block.buffer.resize(estimate, 0);
             }
         }
+        block.size_image(&self.config);
     }
 
     /// Bytes a block's buffer may grow to: [`ESTIMATE_CAP`], or `PayloadSize`
@@ -771,11 +860,24 @@ impl Assembler {
         // without that packet's data. Its gap stays open, so resend asks for
         // the packet again. It still shows that the camera has started sending
         // the block, which `poll` needs. Only where the data ends with a full
-        // packet does an empty one after it leave nothing out.
-        let at_end = block.announced > 0
+        // packet does an empty one after it leave nothing out. Where that is,
+        // the leader says: until it is in, the packet waits. A block sends one
+        // such packet at most, after all others, so the highest id is kept.
+        let leader = block.leader_payload_type.is_some();
+        let at_end = leader
+            && block.announced > 0
             && u64::from(packet_id - 1) * stride as u64 == block.announced as u64;
         if data.is_empty() && !at_end {
             block.any_payload = true;
+            if !leader {
+                let earlier = block.undecided_empty;
+                if earlier.is_none_or(|e| e.packet_id < packet_id) {
+                    block.undecided_empty = Some(*header);
+                }
+                if earlier.is_none() {
+                    return false;
+                }
+            }
             debug!(
                 block_id = block.block_id,
                 packet_id, "ignoring a GVSP data packet that carries no data"
@@ -783,10 +885,13 @@ impl Assembler {
             self.stats.record_ignored_packet(IgnoredPacket::Malformed);
             return false;
         }
-        if block
-            .trailer
-            .as_ref()
-            .is_some_and(|t| packet_id > t.last_payload_id)
+        // Before the leader, what an image needs beyond a trailer whose id is
+        // too low is not known: such a packet is kept, as one that came before
+        // the trailer is.
+        if leader
+            && block
+                .last_data_packet()
+                .is_some_and(|last| packet_id > last)
         {
             self.out_of_range(index, packet_id, data.len());
             return false;
@@ -869,12 +974,15 @@ impl Assembler {
         self.size_mismatch(block_id, packet_id, len, stride);
     }
 
-    fn on_trailer(&mut self, index: usize, header: &GvspHeader, trailer: GvspTrailer) {
+    /// Take the trailer. Returns whether it is the block's first: a repeat is
+    /// not an arrival, since its packet id can be that of a missing data
+    /// packet.
+    fn on_trailer(&mut self, index: usize, header: &GvspHeader, trailer: GvspTrailer) -> bool {
         let limit = self.buffer_limit();
         let block = &mut self.in_flight[index];
         if block.trailer.is_some() {
             self.stats.record_duplicate_packet();
-            return;
+            return false;
         }
         let last_payload_id = header.packet_id.saturating_sub(1);
         block.trailer = Some(TrailerInfo {
@@ -882,9 +990,10 @@ impl Assembler {
             size_y: trailer.size_y,
             payload_type: trailer.payload_type,
         });
+        block.size_image(&self.config);
         if block.unsupported {
             block.resolved = Some(Resolution::Unsupported);
-            return;
+            return true;
         }
         if header.status & STATUS_ERROR != 0 {
             block.resolved = Some(Resolution::Frame(FrameStatus::DeviceStatus(
@@ -892,7 +1001,7 @@ impl Assembler {
             )));
             self.stats
                 .record_missing_packets(missing_with_trailer(block) as u64);
-            return;
+            return true;
         }
         // The trailer is remote input: track no more packets than the buffer
         // could hold, however many it claims. A claim beyond that can never
@@ -907,19 +1016,30 @@ impl Assembler {
             block.short_packet = None;
             self.refuse_short(index, short.0, short.1, short.2);
         }
+        true
     }
 
-    fn try_complete(&mut self, index: usize) {
+    fn try_complete(&mut self, index: usize, now: Instant) {
+        let delay = self.config.resend.delay;
         let block = &mut self.in_flight[index];
         if block.resolved.is_some() || block.unsupported || block.leader.is_none() {
             return;
         }
-        if let Some(trailer) = &block.trailer
-            && block
-                .bitmap
-                .first_n_complete(trailer.last_payload_id as usize)
-        {
+        let (Some(trailer), Some(last)) = (&block.trailer, block.last_data_packet()) else {
+            return;
+        };
+        let counted = trailer.last_payload_id;
+        if !block.bitmap.first_n_complete(counted as usize) {
+            return;
+        }
+        if block.bitmap.first_n_complete(last as usize) {
             block.resolved = Some(Resolution::Frame(FrameStatus::Complete));
+        } else if let Some(resend) = block.resend.as_mut() {
+            // Everything the trailer counts is in and the image goes on: no
+            // later packet shows these gaps, so they are opened here.
+            let bitmap = &block.bitmap;
+            let missing = (counted + 1..=last).filter(|id| !bitmap.contains(*id as usize - 1));
+            resend.beyond_trailer(counted + 1, missing, now + delay);
         }
     }
 
@@ -930,7 +1050,22 @@ impl Assembler {
             block.resolved = Some(Resolution::Unsupported);
             return;
         }
-        let status = if block.trailer.is_some() {
+        let status = if let Some(trailer) = &block.trailer {
+            let counted = trailer.last_payload_id;
+            if block.image_packets > counted
+                && block.bitmap.first_n_complete(counted as usize)
+                && !self.warned.short_image
+            {
+                self.warned.short_image = true;
+                warn!(
+                    block_id = block.block_id,
+                    counted,
+                    needed = block.image_packets,
+                    "every data packet the GVSP trailer counts arrived, and the image needs more: \
+                     the frame is incomplete. If this camera's images are smaller than their \
+                     leader says, please report it"
+                );
+            }
             let missing = missing_with_trailer(block);
             self.stats.record_missing_packets(missing as u64);
             FrameStatus::Incomplete {
@@ -961,6 +1096,9 @@ impl Assembler {
                 break;
             };
             let resolution = block.resolved.expect("checked above");
+            if block.undecided_empty.is_some() {
+                self.stats.record_ignored_packet(IgnoredPacket::Malformed);
+            }
             self.spare_bitmaps.push(std::mem::take(&mut block.bitmap));
             let status = match resolution {
                 Resolution::Unsupported => {
@@ -1000,8 +1138,8 @@ impl Assembler {
                 buffer = block.buffer.len(),
                 payload_size = self.config.payload_size,
                 "a GVSP data packet lies beyond the frame: either past the packet count the \
-                 trailer gave, or past PayloadSize. If PayloadSize was read before a format or \
-                 chunk change, read it again"
+                 trailer gave and the image's pixels, or past PayloadSize. If PayloadSize was \
+                 read before a format or chunk change, read it again"
             );
         }
         self.stats.record_ignored_packet(IgnoredPacket::OutOfRange);
@@ -1028,8 +1166,8 @@ impl Assembler {
 /// The size a block was meant to have (GenTL's `BUFFER_INFO_DATA_SIZE`): its
 /// length when complete; exact too when the trailer and the last data packet
 /// arrived, since the last packet ends the payload; otherwise the planned size,
-/// no larger than the trailer's packet count allows and no smaller than what
-/// arrived.
+/// no larger than the block's packet count ([`BlockInFlight::last_data_packet`])
+/// allows and no smaller than what arrived.
 fn expected_size(block: &BlockInFlight, status: FrameStatus, packet_size: u32) -> Option<usize> {
     if status.is_complete() {
         return Some(block.extent);
@@ -1040,8 +1178,8 @@ fn expected_size(block: &BlockInFlight, status: FrameStatus, packet_size: u32) -
         GVSP_HEADER_SIZE
     };
     let stride = payload_stride(packet_size, header_len).max(1);
-    let trailer_bound = block.trailer.as_ref().map(|t| {
-        let last = t.last_payload_id as usize;
+    let trailer_bound = block.last_data_packet().map(|last| {
+        let last = last as usize;
         (last, last.saturating_mul(stride))
     });
     if let Some((last, _)) = trailer_bound
@@ -1061,13 +1199,11 @@ fn expected_size(block: &BlockInFlight, status: FrameStatus, packet_size: u32) -
 }
 
 /// Packets missing from a block whose trailer arrived: data packets not
-/// received, plus the leader if it was lost. Bounded by the bitmap, not by the
-/// count the trailer claims.
+/// received, those the image needs beyond the trailer's count included, plus
+/// the leader if it was lost. Bounded by the bitmap, not by the count the
+/// trailer claims.
 fn missing_with_trailer(block: &BlockInFlight) -> u32 {
-    let last = block
-        .trailer
-        .as_ref()
-        .map_or(0, |t| t.last_payload_id as usize);
+    let last = block.last_data_packet().unwrap_or(0) as usize;
     let tracked = last.min(block.bitmap.len());
     let holes = (0..tracked)
         .filter(|slot| !block.bitmap.contains(*slot))
@@ -1677,6 +1813,418 @@ mod tests {
         let mut out = Vec::new();
         asm.resend_due(at, &mut out);
         out
+    }
+
+    /// `datagrams` in every order.
+    fn every_order(datagrams: &[Datagram]) -> Vec<Vec<Datagram>> {
+        if datagrams.len() <= 1 {
+            return vec![datagrams.to_vec()];
+        }
+        let mut orders = Vec::new();
+        for first in 0..datagrams.len() {
+            let mut rest = datagrams.to_vec();
+            let head = rest.remove(first);
+            for mut tail in every_order(&rest) {
+                tail.insert(0, head.clone());
+                orders.push(tail);
+            }
+        }
+        orders
+    }
+
+    /// Give the block's trailer, the last of `datagrams`, packet id `id`.
+    fn renumber_trailer(datagrams: &mut [Datagram], id: u32) {
+        let trailer = datagrams.last_mut().expect("a trailer");
+        assert_eq!(trailer.kind, PacketKind::Trailer);
+        trailer.packet_id = id;
+        if trailer.bytes[4] & 0x80 != 0 {
+            trailer.bytes[16..20].copy_from_slice(&id.to_be_bytes());
+        } else {
+            trailer.bytes[5..8].copy_from_slice(&id.to_be_bytes()[1..]);
+        }
+    }
+
+    /// SR-36: a trailer whose packet id is too low says the block ends before
+    /// the image does. The packets the image still needs are missing like any
+    /// others, whatever the order the rest came in. (Reported with the fake
+    /// camera on #255; no camera has been seen to send such a trailer.)
+    #[test]
+    fn a_trailer_id_too_low_does_not_complete_an_image_without_its_tail() {
+        for extended_ids in [false, true] {
+            for low_by in [1, 2, 4] {
+                let block = BlockSpec {
+                    extended_ids,
+                    ..spec(3, 64, 32)
+                };
+                let mut datagrams = block_datagrams(&block, &image(2048, 51));
+                assert_eq!(datagrams.len(), 6, "four data packets");
+                renumber_trailer(&mut datagrams, 5 - low_by);
+                datagrams.retain(|d| d.kind != PacketKind::Payload || d.packet_id <= 4 - low_by);
+                for order in every_order(&datagrams) {
+                    let case = format!(
+                        "extended {extended_ids}, low by {low_by}, order {:?}",
+                        order.iter().map(|d| d.kind).collect::<Vec<_>>()
+                    );
+                    let (mut asm, stats) = assembler();
+                    let t0 = Instant::now();
+                    assert!(feed(&mut asm, &order, t0).is_empty(), "{case}");
+                    let out = poll(&mut asm, t0 + 100 * MS);
+                    assert_eq!(
+                        out[0].status,
+                        FrameStatus::Incomplete {
+                            missing_packets: low_by
+                        },
+                        "{case}"
+                    );
+                    assert!(out[0].expected_size >= Some(2048), "{case}");
+                    assert_eq!(stats.snapshot().packets_missing, u64::from(low_by));
+                }
+            }
+        }
+    }
+
+    /// Data the trailer's packet id puts out of range is used where the image
+    /// needs it, so that the block completes whole in any order of arrival.
+    #[test]
+    fn an_image_packet_beyond_a_low_trailer_is_used_in_any_order() {
+        for low_by in [1, 2] {
+            let img = image(2048, 52);
+            let mut datagrams = block_datagrams(&spec(3, 64, 32), &img);
+            renumber_trailer(&mut datagrams, 5 - low_by);
+            for order in every_order(&datagrams) {
+                let case = format!(
+                    "low by {low_by}, order {:?}",
+                    order
+                        .iter()
+                        .map(|d| (d.kind, d.packet_id))
+                        .collect::<Vec<_>>()
+                );
+                let (mut asm, stats) = assembler();
+                let out = feed(&mut asm, &order, Instant::now());
+                assert_eq!(out.len(), 1, "{case}");
+                assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+                assert!(out[0].payload.as_ref() == img.as_slice(), "{case}");
+                let snap = stats.snapshot();
+                assert_eq!(
+                    snap.packets_ignored() + snap.packets_duplicate + snap.packets_size_mismatch,
+                    0,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A packet beyond both the trailer and the image stays out of range.
+    #[test]
+    fn a_packet_beyond_the_image_and_a_low_trailer_is_out_of_range() {
+        let (mut asm, stats) = assembler();
+        let mut datagrams = block_datagrams(&spec(3, 64, 32), &image(2048, 53));
+        renumber_trailer(&mut datagrams, 4);
+        let last = datagrams.remove(4);
+        let mut beyond = datagrams[1].clone();
+        beyond.bytes[7] = 5;
+        datagrams.push(beyond);
+        datagrams.push(last);
+        let out = feed(&mut asm, &datagrams, Instant::now());
+        assert_eq!(out[0].status, FrameStatus::Complete);
+        assert_eq!(out[0].payload.len(), 2048);
+        assert_eq!(stats.snapshot().packets_ignored_out_of_range, 1);
+    }
+
+    /// Resend asks for the tail a low trailer left out, once the packets the
+    /// trailer counts are in and the gap is old enough. A repeat of the
+    /// trailer, whose id is that of a missing packet, does not close the gap.
+    #[test]
+    fn the_tail_beyond_a_low_trailer_is_asked_for() {
+        for extended_ids in [false, true] {
+            let (mut asm, stats) = resend_assembler();
+            let img = image(8 * 540, 54);
+            let block = BlockSpec {
+                extended_ids,
+                ..spec(3, 540, 8)
+            };
+            let mut datagrams = block_datagrams(&block, &img);
+            let count = datagrams.len() as u32 - 2;
+            renumber_trailer(&mut datagrams, count - 1);
+            let tail: Vec<Datagram> = datagrams
+                .iter()
+                .filter(|d| d.kind == PacketKind::Payload && d.packet_id >= count - 1)
+                .cloned()
+                .collect();
+            datagrams.retain(|d| d.kind != PacketKind::Payload || d.packet_id < count - 1);
+            let trailer = datagrams.last().expect("the trailer").clone();
+            let t0 = Instant::now();
+            assert!(feed(&mut asm, &datagrams, t0).is_empty());
+            assert!(due(&mut asm, t0 + MS).is_empty(), "younger than the delay");
+            assert!(feed(&mut asm, &[trailer], t0 + MS).is_empty());
+            assert_eq!(
+                due(&mut asm, t0 + 2 * MS),
+                vec![ResendRequest {
+                    block_id: 3,
+                    first: count - 1,
+                    last: count,
+                    extended_ids
+                }]
+            );
+            let out = feed(&mut asm, &tail, t0 + 3 * MS);
+            assert_eq!(out[0].status, FrameStatus::Complete);
+            assert_eq!(out[0].payload.as_ref(), img.as_slice());
+            let snap = stats.snapshot();
+            assert_eq!((snap.resend_requested, snap.resend_recovered), (2, 2));
+        }
+    }
+
+    /// The tail counts against the same budget, and the block still closes.
+    #[test]
+    fn a_tail_beyond_the_resend_budget_is_not_asked_for() {
+        let (mut asm, stats) = resend_assembler();
+        let mut datagrams = block_datagrams(&spec(3, 64, 32), &image(2048, 55));
+        renumber_trailer(&mut datagrams, 1);
+        datagrams.retain(|d| d.kind != PacketKind::Payload);
+        let t0 = Instant::now();
+        assert!(feed(&mut asm, &datagrams, t0).is_empty());
+        assert!(due(&mut asm, t0 + 2 * MS).is_empty(), "4 packets of 6");
+        assert_eq!(stats.snapshot().resend_budget_spent, 1);
+        let out = poll(&mut asm, t0 + 100 * MS);
+        assert_eq!(
+            out[0].status,
+            FrameStatus::Incomplete { missing_packets: 4 }
+        );
+    }
+
+    /// Feed `block` carrying `data`, with `PayloadSize` `payload_size`, in
+    /// order, with the trailer early, and with the leader last; it must
+    /// complete with exactly `data` each time.
+    fn completes_as_sent(
+        case: &str,
+        block: &BlockSpec,
+        data: &[u8],
+        payload_size: Option<usize>,
+        edit: impl Fn(&mut Vec<Datagram>),
+    ) {
+        let mut in_order = block_datagrams(block, data);
+        edit(&mut in_order);
+        let packet_size = block.packet_size;
+        let mut early_trailer = in_order.clone();
+        let trailer = early_trailer.pop().expect("the trailer");
+        early_trailer.insert(1, trailer);
+        let mut leader_last = in_order.clone();
+        leader_last.rotate_left(1);
+        for order in [in_order, early_trailer, leader_last] {
+            let stats = StreamStatsAccumulator::new();
+            let mut config = AssemblyConfig::new(packet_size);
+            config.payload_size = payload_size;
+            let mut asm = Assembler::new(config, stats.clone());
+            let out = feed(&mut asm, &order, Instant::now());
+            assert_eq!(out.len(), 1, "{case}");
+            assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+            assert!(out[0].payload.as_ref() == data, "{case}");
+            assert_eq!(stats.snapshot().packets_ignored(), 0, "{case}");
+        }
+    }
+
+    /// The lenient side of SR-36: blocks that carry less than the leader's
+    /// geometry, or whose size it does not give, complete as sent. The data
+    /// ends with a full packet, so nothing but the rule named lets them.
+    #[test]
+    fn a_block_whose_size_the_geometry_does_not_give_completes_as_sent() {
+        const EVT30: u32 = 0x8110_0E30;
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+        let data = image(2 * stride, 56);
+        let none = |_: &mut Vec<Datagram>| {};
+        // Four lines of `stride` Mono8 pixels in the leader, two sent.
+        let half = spec(3, stride as u32, 4);
+        let with = |edit: &dyn Fn(&mut BlockSpec)| {
+            let mut s = half.clone();
+            edit(&mut s);
+            s
+        };
+
+        let s = with(&|s| s.size_y = 2);
+        completes_as_sent("a variable-height frame", &s, &data, None, none);
+        let s = with(&|s| s.size_y = 0);
+        completes_as_sent("Size Y 0", &s, &data, None, none);
+        completes_as_sent("a trailer without Size Y", &half, &data, None, |d| {
+            let trailer = d.last_mut().expect("the trailer");
+            trailer.bytes.truncate(GVSP_HEADER_SIZE + 4);
+        });
+        let s = with(&|s| s.size_y = 5);
+        completes_as_sent("Size Y above the leader's", &s, &data, None, none);
+        let s = with(&|s| (s.width, s.height, s.size_y, s.pixel_format) = (1, 64_000, 2160, EVT30));
+        completes_as_sent("event data", &s, &data, None, none);
+        let s = with(&|s| s.pixel_format = 0x8108_0001);
+        completes_as_sent("a vendor format", &s, &data, None, none);
+        let s = with(&|s| s.pixel_format = 0x0108_FFFF);
+        completes_as_sent("an unknown format", &s, &data, None, none);
+        let s = with(&|s| s.payload_type = 0x4001);
+        completes_as_sent("an image with chunks", &s, &data, None, none);
+        let s = with(&|s| s.payload_type = 0x0005);
+        completes_as_sent("GigE Vision 1.x chunks", &s, &data, None, none);
+        completes_as_sent(
+            "a smaller PayloadSize",
+            &half,
+            &data,
+            Some(2 * stride),
+            none,
+        );
+    }
+
+    /// An image larger than `PayloadSize`, or than the buffer may grow to, is
+    /// not asked for; no geometry a leader can claim overflows.
+    #[test]
+    fn an_image_above_the_buffer_limit_is_not_sized() {
+        let sized = |width, lines, pixel_format, payload_size| {
+            let leader = LeaderInfo {
+                timestamp: 0,
+                pixel_format,
+                width,
+                height: lines,
+                padding_x: 0,
+            };
+            let mut config = AssemblyConfig::new(PACKET_SIZE);
+            config.payload_size = payload_size;
+            image_packets(&leader, lines, 540, &config)
+        };
+        let cap = (ESTIMATE_CAP as u32).div_ceil(540);
+        assert_eq!(sized(1 << 14, 1 << 14, MONO8, None), Some(cap));
+        assert_eq!(sized(1 << 14, (1 << 14) + 1, MONO8, None), None);
+        assert_eq!(sized(540, 4, MONO8, Some(2160)), Some(4));
+        assert_eq!(sized(540, 4, MONO8, Some(2159)), None);
+        const ABC32F: u32 = 0x0260_00C0;
+        assert_eq!(sized(u32::MAX, u32::MAX, ABC32F, None), None);
+        assert_eq!(sized(u32::MAX, u32::MAX, ABC32F, Some(usize::MAX)), None);
+    }
+
+    /// A short packet ends the data, so nothing after it can be missing: a
+    /// block that says plain image and carries less (compressed, say, or the
+    /// lines of a frame that ended early under an unchanged Size Y) completes
+    /// as sent. The first is the size a LUCID TRT009S-E sent.
+    #[test]
+    fn a_short_last_packet_ends_the_block_whatever_the_geometry_says() {
+        let mut evt = spec(1, 1, 64_000);
+        (evt.extended_ids, evt.size_y, evt.pixel_format) = (true, 824, 0x8110_0E30);
+        completes_as_sent("the LUCID block", &evt, &image(824, 57), None, |_| {});
+        completes_as_sent("less", &spec(3, 64, 32), &image(1300, 58), None, |_| {});
+        completes_as_sent(
+            "the last packet cut",
+            &spec(3, 64, 32),
+            &image(2000, 59),
+            None,
+            |_| {},
+        );
+    }
+
+    /// Only the pixels are asked for: declared padding a camera leaves out,
+    /// after the last line or anywhere, does not cost the frame, nor does a
+    /// packing group the image ends inside. The Manta G-125B sends
+    /// ⌈pixels × 12 / 8⌉ bytes at 1291 × 963 in `Mono12Packed` (PX-05).
+    #[test]
+    fn padding_and_unfinished_packing_groups_are_not_asked_for() {
+        const MONO10P: u32 = 0x010A_0046;
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+        let mut padded = spec(3, stride as u32, 4);
+        padded.padding_x = stride as u16;
+        completes_as_sent(
+            "no padding sent",
+            &padded,
+            &image(4 * stride, 60),
+            None,
+            |d| {
+                // Padding Y, the leader's last field.
+                let leader = &mut d[0].bytes;
+                let at = leader.len() - 2;
+                leader[at..].copy_from_slice(&(stride as u16).to_be_bytes());
+            },
+        );
+        let after_the_last = 4 * stride + 3 * stride;
+        completes_as_sent(
+            "the last line without padding",
+            &padded,
+            &image(after_the_last, 61),
+            None,
+            |_| {},
+        );
+        // An odd pixel count whose ⌈bits / 8⌉ fills two packets exactly:
+        // completing the packing group would ask for a third.
+        for (format, width, completed) in [(MONO12_PACKED, 721, 1083), (MONO10P, 865, 1085)] {
+            let s = BlockSpec::image(3, width, 1, format, 577);
+            let size = image_size(format, width, 1);
+            assert_eq!(size, 2 * s.payload_stride());
+            let group = PixelFormat::from_code(format).image_bytes(width, 1);
+            assert_eq!(group, Some(completed));
+            completes_as_sent("an odd width", &s, &image(size, 62), None, |_| {});
+        }
+        let manta = BlockSpec::image(1, 1291, 963, MONO12_PACKED, PACKET_SIZE);
+        let data = image(1_864_850, 63);
+        completes_as_sent("the Manta", &manta, &data, Some(1_864_850), |_| {});
+    }
+
+    /// The empty packet after an image that ends with a full one is accepted
+    /// wherever it arrives, the leader's place included: before the leader it
+    /// cannot be told from one that leaves data out, so it waits.
+    #[test]
+    fn an_empty_data_packet_at_the_end_is_accepted_in_any_order() {
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+        let img = image(3 * stride, 47);
+        let mut datagrams = block_datagrams(&spec(3, stride as u32, 3), &img);
+        renumber_trailer(&mut datagrams, 5);
+        datagrams.insert(4, emptied(&datagrams[3], 4));
+        for payload_size in [None, Some(3 * stride), Some(4 * stride), Some(1 << 20)] {
+            for order in every_order(&datagrams) {
+                let case = format!(
+                    "PayloadSize {payload_size:?}, order {:?}",
+                    order.iter().map(|d| d.packet_id).collect::<Vec<_>>()
+                );
+                let (mut asm, stats) = resend_assembler();
+                let mut config = asm.config();
+                config.payload_size = payload_size;
+                asm.set_config(config);
+                let t0 = Instant::now();
+                let out = feed(&mut asm, &order, t0);
+                assert_eq!(out.len(), 1, "{case}");
+                assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+                assert!(out[0].payload.as_ref() == img.as_slice(), "{case}");
+                let snap = stats.snapshot();
+                assert_eq!(snap.packets_ignored() + snap.packets_duplicate, 0, "{case}");
+            }
+        }
+    }
+
+    /// An empty packet that leaves data out is ignored and counted once, also
+    /// when it came before the leader, and when the leader never comes. The
+    /// one here lies where a stale `PayloadSize` says the data ends.
+    #[test]
+    fn an_empty_data_packet_before_the_leader_is_counted_once() {
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+        let img = image(2048, 48);
+        let mut datagrams = block_datagrams(&spec(3, 64, 32), &img);
+        datagrams.insert(1, emptied(&datagrams[1], 5));
+        for lost_leader in [false, true] {
+            let mut order = datagrams.clone();
+            order.rotate_left(1);
+            if lost_leader {
+                order.pop();
+            }
+            let (mut asm, stats) = assembler();
+            let mut config = asm.config();
+            config.payload_size = Some(4 * stride);
+            asm.set_config(config);
+            let t0 = Instant::now();
+            let mut out = feed(&mut asm, &order, t0);
+            out.extend(poll(&mut asm, t0 + 100 * MS));
+            let expected = if lost_leader {
+                FrameStatus::Incomplete { missing_packets: 1 }
+            } else {
+                FrameStatus::Complete
+            };
+            assert_eq!(out[0].status, expected);
+            assert_eq!(out[0].payload.as_ref(), img.as_slice());
+            let snap = stats.snapshot();
+            assert_eq!(
+                (snap.packets_ignored_malformed, snap.packets_size_mismatch),
+                (1, 0)
+            );
+        }
     }
 
     /// A lost data packet is asked for once its gap is old enough, and

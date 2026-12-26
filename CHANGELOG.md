@@ -40,6 +40,10 @@ release opens with what to read before upgrading.
   missing that packet's data was reported complete and `to_numpy()` failed on
   it. It now counts in `packets_ignored_malformed`, and with resend on the
   packet is asked for again ([#256]).
+- **An image is no longer complete without its last packets when the GVSP
+  trailer's packet id is too low.** The packets an uncompressed image still
+  needs are now asked for again with resend on, and otherwise the frame is
+  incomplete ([#NNN]).
 - **A GigE stream no longer starts with frames sent before it was open.** A
   camera still sending an earlier acquisition could fill the new stream's
   socket while it was being set up. The packet-size probe threw that away as a
@@ -93,6 +97,7 @@ release opens with what to read before upgrading.
 [#265]: https://github.com/VitalyVorobyev/viva-genicam/pull/265
 [#266]: https://github.com/VitalyVorobyev/viva-genicam/pull/266
 [#267]: https://github.com/VitalyVorobyev/viva-genicam/pull/267
+[#NNN]: https://github.com/VitalyVorobyev/viva-genicam/pull/NNN
 
 ## Releases
 

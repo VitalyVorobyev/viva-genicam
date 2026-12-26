@@ -1319,3 +1319,45 @@ fn a_string_longer_than_its_register_is_refused() {
     // Bytes, not characters: 9 two-byte characters need 18.
     assert!(nodemap.set_string("Label", "ééééééééé", &io).is_err());
 }
+
+// ── A float's increment ─────────────────────────────────────────────────────
+
+/// An `ExposureTime` shape: a `<Float>` whose bounds
+/// and increment are registers. GenICam Standard
+/// v2.1.1 §2.8.9 gives a `<Float>` an `<Inc>` or `<pInc>` that is reported and
+/// not verified on writing.
+const FLOAT_INC_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Float Name="Exposure"><pValue>ExposureReg</pValue><pMin>MinReg</pMin><pMax>MaxReg</pMax><pInc>IncReg</pInc></Float>
+  <Float Name="Fixed"><Value>1</Value><Min>0</Min><Max>10</Max><Inc>0.25</Inc></Float>
+  <FloatReg Name="ExposureReg"><Address>0x100</Address><Length>8</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="MinReg"><Address>0x108</Address><Length>8</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="MaxReg"><Address>0x110</Address><Length>8</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="IncReg"><Address>0x118</Address><Length>8</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn a_float_reports_its_increment() {
+    let mut nodemap = nodemap(FLOAT_INC_XML);
+    let io = MemIo::with(&[
+        (0x108, 50.0f64.to_le_bytes().to_vec()),
+        (0x110, 1000.0f64.to_le_bytes().to_vec()),
+        (0x118, 12.5f64.to_le_bytes().to_vec()),
+    ]);
+    let range = |nodemap: &NodeMap, name: &str| {
+        nodemap
+            .feature_state(name, &io)
+            .expect("state")
+            .range
+            .expect("range")
+    };
+    assert_eq!(range(&nodemap, "Exposure").inc, Some(12.5));
+    assert_eq!(range(&nodemap, "Fixed").inc, Some(0.25));
+    let declared = nodemap.node("Fixed").expect("node").inc();
+    assert!(matches!(declared, Some(viva_genapi::Value::Float(inc)) if inc == 0.25));
+
+    // Not verified on writing: an off-increment write is accepted.
+    nodemap.set_float("Exposure", 61.0, &io).expect("write");
+    assert_eq!(io.writes_to(0x100), vec![61.0f64.to_le_bytes().to_vec()]);
+}

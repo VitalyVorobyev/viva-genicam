@@ -346,6 +346,8 @@ pub(crate) fn parse_float(
     let mut pvalue = None;
     let mut p_min = None;
     let mut p_max = None;
+    let mut inc = None;
+    let mut p_inc = None;
     let mut byte_order: Option<ByteOrder> = None;
     let mut value = None;
     let mut indexed = IndexedBuilder::default();
@@ -404,6 +406,17 @@ pub(crate) fn parse_float(
                 "Max" => {
                     let text = read_text_start(reader, e)?;
                     max = Some(parse_f64(&text)?);
+                }
+                "Inc" => {
+                    let text = read_text_start(reader, e)?;
+                    inc = Some(parse_f64(&text)?);
+                }
+                "pInc" => {
+                    let text = read_text_start(reader, e)?;
+                    let target = text.trim();
+                    if !target.is_empty() {
+                        p_inc = Some(target.to_string());
+                    }
                 }
                 "Unit" => {
                     let text = read_text_start(reader, e)?;
@@ -495,6 +508,8 @@ pub(crate) fn parse_float(
         pvalue,
         p_min,
         p_max,
+        inc,
+        p_inc,
         value,
         indexed,
         encoding,

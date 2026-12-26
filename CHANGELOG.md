@@ -46,6 +46,9 @@ release opens with what to read before upgrading.
   side effect, but it does not run for a size of 1500 bytes or less ([#259]).
 - **A string longer than its register is refused.** `set_string` returns
   `InvalidText` and writes nothing, where it wrote the first bytes that fit.
+- **A `<Float>`'s `<Inc>` and `<pInc>` are read.** `FeatureState::range` reports
+  the increment, and `Node::inc` returns it; it is not verified on writing
+  (§2.8.9). `NodeDecl::Float` and `FloatNode` gain `inc` and `p_inc`.
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257

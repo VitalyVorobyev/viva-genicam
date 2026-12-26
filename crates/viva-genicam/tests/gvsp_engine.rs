@@ -639,9 +639,7 @@ struct Request {
 impl ControlPort {
     fn new() -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind control port");
-        socket
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .expect("read timeout");
+        socket.set_nonblocking(true).expect("non-blocking");
         Self { socket }
     }
 
@@ -654,10 +652,21 @@ impl ControlPort {
 
     /// The next request within `within`, its raw bytes checked against the
     /// header every `PACKETRESEND_CMD` carries.
+    ///
+    /// It waits for readiness, as the receive thread does, and not with a
+    /// receive timeout: on Windows a datagram that arrives as the timeout
+    /// fires can be lost (ADR-0025).
     fn next(&self, within: Duration) -> Option<(Request, Vec<u8>)> {
         let deadline = Instant::now() + within;
         let mut buf = [0u8; 2048];
-        while Instant::now() < deadline {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            if !viva_genicam::gige::wait_readable(&self.socket, left).expect("wait") {
+                continue;
+            }
             let Ok((len, from)) = self.socket.recv_from(&mut buf) else {
                 continue;
             };
@@ -695,7 +704,6 @@ impl ControlPort {
             };
             return Some((request, bytes));
         }
-        None
     }
 }
 
@@ -932,9 +940,11 @@ async fn a_packet_refusal_does_not_cancel_its_neighbours_recovery() {
         bytes: vec![0x80, 0x0C, 0x00, 0x09, 0x03, 0x00, 0x00, 0x03],
     };
     h.send(&[refused.clone(), refused]);
+    // Each is checked before the next is awaited, so a failure names the one
+    // that did not come.
     let (left, _) = control.next(WAIT).expect("retry before refused packet");
-    let (right, _) = control.next(WAIT).expect("retry after refused packet");
     assert_eq!((left.first, left.last), (2, 2));
+    let (right, _) = control.next(WAIT).expect("retry after refused packet");
     assert_eq!((right.first, right.last), (4, 4));
     h.send(&[datagrams[2].clone(), datagrams[4].clone()]);
     let frame = tokio::time::timeout(WAIT, h.stream.next_frame())

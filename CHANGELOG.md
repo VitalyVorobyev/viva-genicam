@@ -10,6 +10,11 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A string longer than its register is refused.** `set_string` returns
+  `InvalidText` and writes nothing, where it wrote the first bytes that fit.
+
 ## Releases
 
 | Series | Releases | File |

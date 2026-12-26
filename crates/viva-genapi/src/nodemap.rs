@@ -2817,11 +2817,21 @@ impl NodeMap {
             return Ok(());
         };
         let (address, len) = self.locate_for_write(name, addressing, io)?;
+        // A value the register cannot hold is refused, not cut short: what
+        // the device would then keep is not what the caller wrote. One that
+        // fills the register exactly has no room for a terminator, and needs
+        // none (the read stops at the register's end as at a NUL).
+        let bytes = value.as_bytes();
+        if bytes.len() > len as usize {
+            return Err(GenApiError::InvalidText {
+                name: name.to_string(),
+                expected: "a string that fits the register",
+                text: value.to_string(),
+            });
+        }
         // Build byte buffer with null termination
         let mut buf = vec![0u8; len as usize];
-        let bytes = value.as_bytes();
-        let copy_len = bytes.len().min(len as usize);
-        buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        buf[..bytes.len()].copy_from_slice(bytes);
         io.write(address, &buf)?;
         self.invalidate_dependents(name);
         if self.keeps_written(name) {

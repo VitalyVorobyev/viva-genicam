@@ -10,6 +10,16 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A GVSP data packet that carries no data no longer completes a frame.**
+  Taken as received, it passed for the block's short last packet, so a frame
+  missing that packet's data was reported complete and `to_numpy()` failed on
+  it. It now counts in `packets_ignored_malformed`, and with resend on the
+  packet is asked for again ([#256]).
+
+[#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
+
 ## Releases
 
 | Series | Releases | File |

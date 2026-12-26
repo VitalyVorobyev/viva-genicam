@@ -58,7 +58,8 @@ pub struct StreamStats {
     /// Packets never received, of frames closed incomplete. A lower bound when
     /// a trailer is missing, since the trailer is what says how many there were.
     pub packets_missing: u64,
-    /// Datagrams that are not GVSP.
+    /// Datagrams that are not GVSP, and data packets that place nothing:
+    /// packet id 0, or no data.
     pub packets_ignored_malformed: u64,
     /// Packets of a format or payload type the engine does not assemble.
     pub packets_ignored_unsupported: u64,
@@ -127,7 +128,8 @@ impl StreamStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) enum IgnoredPacket {
-    /// Not a GVSP packet.
+    /// Not a GVSP packet, or a data packet that places nothing: packet id 0,
+    /// or no data.
     Malformed,
     /// A packet format or payload type the engine does not assemble.
     Unsupported,

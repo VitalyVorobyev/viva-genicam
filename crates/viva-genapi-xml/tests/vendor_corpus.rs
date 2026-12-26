@@ -125,11 +125,6 @@ const EXPECTED_IGNORED: &[(&str, &str, &str)] = &[
     ),
     (
         "Integer",
-        "pValueCopy",
-        "GA-51: a write is not copied to <pValueCopy>",
-    ),
-    (
-        "Integer",
         "EventID",
         "GA-52: an event does not invalidate the node its <EventID> names",
     ),

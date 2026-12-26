@@ -7,8 +7,9 @@ use tracing::warn;
 use super::{
     NodeMetaBuilder, TAG_BIT, TAG_BYTE_ORDER, TAG_DISPLAY_NAME, TAG_ENDIANESS, TAG_ENDIANNESS,
     TAG_INT_SWISS_KNIFE, TAG_LSB, TAG_LSB_MIXED, TAG_MASK, TAG_MSB, TAG_MSB_MIXED, TAG_P_ADDRESS,
-    TAG_P_INDEX, TAG_P_PORT, TAG_P_SELECTED, TAG_P_VALUE, TAG_VALUE, handle_addressing_empty,
-    handle_addressing_start, handle_p_selected_start, handle_predicate_start,
+    TAG_P_INDEX, TAG_P_PORT, TAG_P_SELECTED, TAG_P_VALUE, TAG_P_VALUE_COPY, TAG_VALUE,
+    handle_addressing_empty, handle_addressing_start, handle_p_selected_start,
+    handle_predicate_start,
 };
 use crate::builders::{AddressingBuilder, BitfieldBuilder};
 use crate::util::{
@@ -49,12 +50,8 @@ pub(crate) fn parse_enum(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "pValue" => {
-                    let text = read_text_start(reader, e)?;
-                    let target = text.trim();
-                    if !target.is_empty() {
-                        pvalue = Some(target.to_string());
-                    }
+                TAG_P_VALUE | TAG_P_VALUE_COPY => {
+                    meta_builder.handle_value_target(reader, e, &mut pvalue)?;
                 }
                 // The enumeration's own `<Value>`; an entry's is read with
                 // the entry.
@@ -164,12 +161,8 @@ pub(crate) fn parse_boolean(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "pValue" => {
-                    let text = read_text_start(reader, e)?;
-                    let target = text.trim();
-                    if !target.is_empty() {
-                        pvalue = Some(target.to_string());
-                    }
+                TAG_P_VALUE | TAG_P_VALUE_COPY => {
+                    meta_builder.handle_value_target(reader, e, &mut pvalue)?;
                 }
                 "OnValue" => {
                     let text = read_text_start(reader, e)?;

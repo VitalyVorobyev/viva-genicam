@@ -66,15 +66,25 @@ release opens with what to read before upgrading.
   or `<Enumeration>` whose `<pValue>` names one was refused as "an Enumeration,
   not an Integer", as `VCDTriggerEnable` is on The Imaging Source's DMK
   33GP2000e and 33GX174; reading it now gives the current entry's value, and
-  writing it, or an `<Integer>` or converter over one, selects the entry with
-  that value.
+  writing it, or an `<Integer>` over one, selects the entry with that value.
 - **An `<Enumeration>` or `<Integer>` whose value depends on itself is an
   error.** Reading one in a malformed document panicked or overflowed the stack.
+- **A write to a node with `<pValueCopy>` targets reaches them.** `set_integer`,
+  `set_float`, `set_enum` and `set_bool` write the `<pValue>` and each target in
+  the order the document gives them (GenICam Standard v2.1.1 §2.8.5), a target
+  taking the value as its own kind. The first write that fails ends the
+  sequence, and copies that lead back to a node being written are an error.
+  `NodeMap::invalidated_by` includes the targets. `NodeMeta` gains
+  `value_copies` and `copies_before_value` ([#261]).
+- **A `<Converter>` or `<IntConverter>` whose `<pValue>` is an `<Enumeration>`
+  or a `<Converter>` can be written.** The write failed with a type error; an
+  enumeration now takes the entry with the converted value ([#261]).
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257
 [#258]: https://github.com/VitalyVorobyev/viva-genicam/pull/258
 [#259]: https://github.com/VitalyVorobyev/viva-genicam/pull/259
+[#261]: https://github.com/VitalyVorobyev/viva-genicam/pull/261
 [#262]: https://github.com/VitalyVorobyev/viva-genicam/pull/262
 [#263]: https://github.com/VitalyVorobyev/viva-genicam/pull/263
 [#264]: https://github.com/VitalyVorobyev/viva-genicam/pull/264

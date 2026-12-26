@@ -439,6 +439,18 @@ pub struct NodeMeta {
     /// (§2.8.10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polling_time_ms: Option<u64>,
+    /// `<pValueCopy>` targets, in declaration order: nodes that receive every
+    /// value written to this one (an `<Integer>`, `<Float>`, `<Enumeration>`
+    /// or `<Boolean>`). GenICam Standard v2.1.1 §2.8.5: "SetValue writes to
+    /// the pValue and the pValueCopy sub-nodes in the order in which they are
+    /// given".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_copies: Vec<String>,
+    /// How many of [`value_copies`](Self::value_copies), from the first, the
+    /// document gives before the node's `<pValue>`: those are written before
+    /// it, the others after. Zero without a `<pValue>`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copies_before_value: usize,
     /// Child elements the parser read past without interpreting them, by
     /// tag, in document order: `<Extension>`, `<DocuURL>`, or something that
     /// changes the value and is not supported yet. A child of an
@@ -447,6 +459,10 @@ pub struct NodeMeta {
     /// [`XmlModel::ignored`] lists them for a whole document.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// `<Cachable>`: whether a register's value may be answered from a cache.
@@ -3316,6 +3332,60 @@ mod tests {
             NodeDecl::Integer { meta, .. } => meta,
             other => panic!("unexpected node: {other:?}"),
         }
+    }
+
+    /// GenICam Standard v2.1.1 §2.8.5: each `<pValueCopy>` is kept, in order,
+    /// on the node's metadata, and no longer read past.
+    #[test]
+    fn p_value_copies_are_kept_in_order() {
+        let model = parse_fragment(
+            r#"<Integer Name="I"><pValue>R</pValue><pValueCopy>A</pValueCopy><pValueCopy> B </pValueCopy><pValueCopy></pValueCopy></Integer>"#,
+        );
+        let meta = only_meta(&model);
+        assert_eq!(meta.value_copies, ["A", "B"]);
+        assert!(meta.ignored.is_empty(), "{:?}", meta.ignored);
+    }
+
+    /// §2.8.5: values are written "in the order in which they are given", so
+    /// the copies before the `<pValue>` are told from those after it, for
+    /// every element that takes a value. The TIS DMK 33GP2000e and 33GX174
+    /// give `ActionDeviceKey` its copy first.
+    #[test]
+    fn copies_before_the_p_value_are_counted() {
+        let targets = "<pValueCopy>A</pValueCopy><pValueCopy/><pValue>R</pValue>\
+                       <pValueCopy>B</pValueCopy>";
+        for (tag, own) in [
+            ("Integer", ""),
+            ("Float", ""),
+            ("Boolean", ""),
+            (
+                "Enumeration",
+                r#"<EnumEntry Name="Off"><Value>0</Value></EnumEntry>"#,
+            ),
+        ] {
+            let model = parse_fragment(&format!(r#"<{tag} Name="N">{own}{targets}</{tag}>"#));
+            let meta = model.nodes[0].meta();
+            assert_eq!(meta.value_copies, ["A", "B"], "{tag}");
+            assert_eq!(meta.copies_before_value, 1, "{tag}");
+            assert!(meta.ignored.is_empty(), "{tag}: {:?}", meta.ignored);
+        }
+        let model = parse_fragment(
+            r#"<Integer Name="I"><pValueCopy>A</pValueCopy><Value>0</Value></Integer>"#,
+        );
+        assert_eq!(only_meta(&model).value_copies, ["A"]);
+        assert_eq!(only_meta(&model).copies_before_value, 0, "no <pValue>");
+    }
+
+    /// A `<pValueCopy>` on an element whose copies are not written is
+    /// recorded as read past, not lost.
+    #[test]
+    fn a_copy_on_a_converter_is_recorded_as_ignored() {
+        let model = parse_fragment(
+            r#"<Converter Name="C"><FormulaTo>FROM</FormulaTo><FormulaFrom>TO</FormulaFrom><pValue>R</pValue><pValueCopy>A</pValueCopy></Converter>"#,
+        );
+        let meta = model.nodes[0].meta();
+        assert!(meta.value_copies.is_empty(), "{:?}", meta.value_copies);
+        assert_eq!(meta.ignored, ["pValueCopy"]);
     }
 
     /// Regression for issue #122: The Imaging Source's DMK 33GP2000e ships its

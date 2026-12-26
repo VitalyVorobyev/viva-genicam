@@ -5,7 +5,7 @@ mod refresh;
 
 pub use ports::ChunkData;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, hash_map::Entry as HashMapEntry};
 
 use tracing::{debug, trace, warn};
@@ -58,6 +58,9 @@ pub struct NodeMap {
     /// `<Cachable>` and `<PollingTime>` resolved per node, the clock polling
     /// is measured against, and what changed when (ADR-0029).
     refresh: refresh::Refresh,
+    /// The integer references being read or written now, outermost first; see
+    /// [`NodeMap::follow_reference`].
+    following: RefCell<Vec<(AccessDirection, String)>>,
 }
 
 fn register_addressing_dependency(
@@ -522,6 +525,7 @@ impl NodeMap {
             ports,
             attached: ports::Attached::default(),
             refresh: refresh::Refresh::default(),
+            following: RefCell::default(),
         };
         map.command_targets = map.find_command_targets();
         map.link_selected_values();
@@ -689,10 +693,49 @@ impl NodeMap {
     /// way. [`NodeMap::get_integer`] on the enumeration itself stays a type
     /// error.
     fn get_referenced_integer(&self, name: &str, io: &dyn RegisterIo) -> Result<i64, GenApiError> {
-        match self.nodes.get(name) {
+        self.follow_reference(AccessDirection::Read, name)?;
+        let value = match self.nodes.get(name) {
             Some(Node::Enum(_)) => self.get_enum_numeric(name, io),
             _ => self.get_integer(name, io),
+        };
+        self.following.borrow_mut().pop();
+        value
+    }
+
+    /// Write the integer a node references: [`NodeMap::set_integer`], or for
+    /// an `<Enumeration>` the selection of the entry with that value, under
+    /// the rules of [`NodeMap::set_enum`]. A value no entry has is refused.
+    fn set_referenced_integer(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        self.follow_reference(AccessDirection::Write, name)?;
+        let written = match self.nodes.get(name) {
+            Some(Node::Enum(node)) => self
+                .lookup_enum_entry(node, value, io)
+                .and_then(|entry| self.set_enum(name, &entry, io)),
+            _ => self.set_integer(name, value, io),
+        };
+        self.following.borrow_mut().pop();
+        written
+    }
+
+    /// Note that the integer reference `name` is being followed, for the
+    /// caller to remove once it has been. One met again on the way needs its
+    /// own value: malformed XML, refused here instead of recursing without
+    /// end.
+    fn follow_reference(&self, direction: AccessDirection, name: &str) -> Result<(), GenApiError> {
+        let mut following = self.following.borrow_mut();
+        if following.iter().any(|(d, n)| *d == direction && n == name) {
+            return Err(GenApiError::eval(
+                name,
+                SkEvalError::Cycle(name.to_string()),
+            ));
         }
+        following.push((direction, name.to_string()));
+        Ok(())
     }
 
     /// Write an integer feature and update dependent caches.
@@ -724,13 +767,13 @@ impl NodeMap {
         }
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.set_integer(&pv, value, io);
+            return self.set_referenced_integer(&pv, value, io);
         }
         if let Some(indexed) = &node.indexed {
             match self.indexed_value(name, indexed, io)? {
                 (_, IndexedSrc::FromNode(target)) => {
                     let target = target.clone();
-                    return self.set_integer(&target, value, io);
+                    return self.set_referenced_integer(&target, value, io);
                 }
                 (slot, IndexedSrc::Literal(_)) => {
                     debug!(node = %name, ?slot, value, "write indexed constant");
@@ -956,7 +999,7 @@ impl NodeMap {
             {
                 return Ok(value);
             }
-            let raw_value = self.get_integer(&pv, io)?;
+            let raw_value = self.get_referenced_integer(&pv, io)?;
             let entry = self.lookup_enum_entry(node, raw_value, io)?;
             self.note_entry(name, entry_is_self_clearing(node, &entry));
             if self.may_cache(name) {
@@ -1031,7 +1074,7 @@ impl NodeMap {
         let self_clearing = entry_decl.is_self_clearing;
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            self.set_integer(&pv, raw, io)?;
+            self.set_referenced_integer(&pv, raw, io)?;
             // Re-borrow node after mutable self call.
             let node = self.get_enum_node(name)?;
             node.invalidate();
@@ -1485,7 +1528,7 @@ impl NodeMap {
         self.ensure_readable_now(&node.access, name)?;
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            let raw = self.get_integer(&pv, io)?;
+            let raw = self.get_referenced_integer(&pv, io)?;
             let on = node.on_value.unwrap_or(1);
             return Ok(raw == on);
         }
@@ -1538,7 +1581,7 @@ impl NodeMap {
             let on = node.on_value.unwrap_or(1);
             let off = node.off_value.unwrap_or(0);
             let raw = if value { on } else { off };
-            return self.set_integer(&pv, raw, io);
+            return self.set_referenced_integer(&pv, raw, io);
         }
         // A floating boolean has no register: the value lives here, as a
         // floating integer's does (GenICam Standard v2.1.1 §2.8.5).
@@ -1599,7 +1642,7 @@ impl NodeMap {
             let polls = self.imposed_access(name) != Some(AccessMode::WO)
                 && !self.write_only_now(&pv, io)?;
             debug!(node = %name, value, "execute command via pValue");
-            self.set_integer(&pv, value, io)?;
+            self.set_referenced_integer(&pv, value, io)?;
             self.note_command(name, polls);
             self.invalidate_dependents(name);
             return Ok(());
@@ -1660,7 +1703,7 @@ impl NodeMap {
                 node.invalidate_cache();
             }
         }
-        let current = self.get_integer(target, io)?;
+        let current = self.get_referenced_integer(target, io)?;
         let done = current != expected;
         trace!(node = %name, current, expected, done, "command IsDone");
         if done {
@@ -1749,24 +1792,17 @@ impl NodeMap {
         raw_value: i64,
         io: &dyn RegisterIo,
     ) -> Result<String, GenApiError> {
-        {
-            let mut cache = node.mapping_cache.borrow_mut();
-            if cache.is_none() {
-                *cache = Some(self.build_enum_mapping(node, io)?);
-            }
-            if let Some(mapping) = cache.as_ref()
-                && let Some(entry) = mapping.by_value.get(&raw_value)
-            {
-                return Ok(entry.clone());
-            }
-            *cache = Some(self.build_enum_mapping(node, io)?);
-            if let Some(mapping) = cache.as_ref()
-                && let Some(entry) = mapping.by_value.get(&raw_value)
-            {
-                return Ok(entry.clone());
-            }
+        let entry_of = |mapping: &EnumMapping| mapping.by_value.get(&raw_value).cloned();
+        let cached = node.mapping_cache.borrow().as_ref().and_then(entry_of);
+        if let Some(entry) = cached {
+            return Ok(entry);
         }
-        Err(GenApiError::EnumValueUnknown {
+        // Not borrowed while it is built: an entry's `<pValue>` can lead back
+        // to this enumeration.
+        let mapping = self.build_enum_mapping(node, io)?;
+        let entry = entry_of(&mapping);
+        node.mapping_cache.replace(Some(mapping));
+        entry.ok_or_else(|| GenApiError::EnumValueUnknown {
             node: node.name.clone(),
             value: raw_value,
         })
@@ -2505,18 +2541,18 @@ impl NodeMap {
     fn get_enum_numeric(&self, name: &str, io: &dyn RegisterIo) -> Result<i64, GenApiError> {
         let entry = self.get_enum(name, io)?;
         let node = self.get_enum_node(name)?;
-        {
-            let mut mapping = node.mapping_cache.borrow_mut();
-            if mapping.is_none() {
-                *mapping = Some(self.build_enum_mapping(node, io)?);
+        let value_of = |mapping: &EnumMapping| mapping.by_name.get(&entry).copied();
+        let cached = node.mapping_cache.borrow().as_ref().and_then(value_of);
+        let value = match cached {
+            Some(value) => Some(value),
+            None => {
+                let mapping = self.build_enum_mapping(node, io)?;
+                let value = value_of(&mapping);
+                node.mapping_cache.replace(Some(mapping));
+                value
             }
-            if let Some(map) = mapping.as_ref()
-                && let Some(value) = map.by_name.get(&entry)
-            {
-                return Ok(*value);
-            }
-        }
-        Err(GenApiError::EnumNoSuchEntry {
+        };
+        value.ok_or_else(|| GenApiError::EnumNoSuchEntry {
             node: name.to_string(),
             entry,
         })
@@ -2784,7 +2820,7 @@ impl NodeMap {
         match self.nodes.get(p_value) {
             Some(Node::Float(_)) => self.set_float(p_value, raw.as_f64(), io),
             Some(Node::Boolean(_)) => self.set_bool(p_value, raw.is_truthy(), io),
-            Some(_) => self.set_integer(p_value, sk_to_i64(p_value, raw)?, io),
+            Some(_) => self.set_referenced_integer(p_value, sk_to_i64(p_value, raw)?, io),
             None => Err(GenApiError::NodeNotFound(p_value.to_string())),
         }
     }

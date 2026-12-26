@@ -59,6 +59,14 @@ release opens with what to read before upgrading.
 - **An `<Enumeration>` can be a `<pIndex>`, `<pAddress>` or `<pLength>`
   provider.** The reference was refused as "an Enumeration, not an Integer";
   its integer value is now read, as in a formula.
+- **A feature over an `<Enumeration>` can be read and written.** A `<Boolean>`
+  or `<Enumeration>` whose `<pValue>` names one was refused as "an Enumeration,
+  not an Integer", as `VCDTriggerEnable` is on The Imaging Source's DMK
+  33GP2000e and 33GX174; reading it now gives the current entry's value, and
+  writing it, or an `<Integer>` or converter over one, selects the entry with
+  that value.
+- **An `<Enumeration>` or `<Integer>` whose value depends on itself is an
+  error.** Reading one in a malformed document panicked or overflowed the stack.
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257

@@ -1548,3 +1548,223 @@ fn an_enumeration_is_still_not_an_integer_feature() {
     let io = MemIo::default();
     assert!(nodemap.get_integer("Selector", &io).is_err());
 }
+
+// ── A feature over an enumeration ───────────────────────────────────────────
+
+/// The trigger block of The Imaging Source DMK 33GP2000e and 33GX174
+/// (`TIS_DMK_33GP2000e.xml`, `TIS_dmk_33GX174.xml`, both a single line): a
+/// `<Boolean>` over an `<Enumeration>`, twice, the second locked while the
+/// trigger is off.
+const BOOLEAN_OVER_ENUM_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="1">
+  <Boolean Name="VCDTriggerEnable" NameSpace="Custom"><pValue>TriggerMode</pValue></Boolean>
+  <Boolean Name="VCDTriggerPolarity" NameSpace="Custom"><pIsLocked>VCDTriggerSubElementLocked</pIsLocked><pValue>TriggerActivation</pValue></Boolean>
+  <IntSwissKnife Name="VCDTriggerSubElementLocked"><pVariable Name="T">TriggerMode</pVariable><Formula>(T = 0) ? 1 : 0</Formula></IntSwissKnife>
+  <Enumeration Name="TriggerMode">
+    <EnumEntry Name="Off"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="On"><Value>1</Value></EnumEntry>
+    <pValue>TriggerModeRegister</pValue>
+  </Enumeration>
+  <Enumeration Name="TriggerActivation">
+    <EnumEntry Name="RisingEdge"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="FallingEdge"><Value>0</Value></EnumEntry>
+    <pValue>TriggerPolarityRegister</pValue>
+  </Enumeration>
+  <IntReg Name="TriggerModeRegister"><Address>0xFF000030</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <IntReg Name="TriggerPolarityRegister"><Address>0xFF000050</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// The value behind `<pValue>` is the enumeration's current entry's: no
+/// `<OnValue>` is declared, so 1 is on and 0 is off.
+#[test]
+fn a_boolean_over_an_enumeration_reads_its_entrys_value() {
+    let nodemap = nodemap(BOOLEAN_OVER_ENUM_XML);
+    let io = MemIo::with(&[(0xFF00_0030, be32(1)), (0xFF00_0050, be32(0))]);
+    assert!(nodemap.get_bool("VCDTriggerEnable", &io).expect("On"));
+    assert!(
+        !nodemap
+            .get_bool("VCDTriggerPolarity", &io)
+            .expect("Falling")
+    );
+    let state = nodemap
+        .feature_state("VCDTriggerEnable", &io)
+        .expect("state");
+    assert_eq!(state.value, FeatureValue::Boolean(true));
+}
+
+/// Writing one selects the entry with that value, and the feature follows an
+/// entry written by name.
+#[test]
+fn a_boolean_over_an_enumeration_selects_the_entry_with_its_value() {
+    let mut nodemap = nodemap(BOOLEAN_OVER_ENUM_XML);
+    let io = MemIo::default();
+    assert!(matches!(
+        nodemap.set_bool("VCDTriggerPolarity", true, &io),
+        Err(GenApiError::Locked { .. })
+    ));
+    nodemap.set_bool("VCDTriggerEnable", true, &io).expect("on");
+    assert_eq!(io.writes_to(0xFF00_0030), vec![be32(1)]);
+    assert_eq!(nodemap.get_enum("TriggerMode", &io).expect("mode"), "On");
+    nodemap
+        .set_bool("VCDTriggerPolarity", true, &io)
+        .expect("rising");
+    assert_eq!(io.writes_to(0xFF00_0050), vec![be32(1)]);
+
+    nodemap.set_enum("TriggerMode", "Off", &io).expect("off");
+    assert!(!nodemap.get_bool("VCDTriggerEnable", &io).expect("off"));
+}
+
+/// The deprecated names of the Micro-Epsilon scanCONTROL
+/// (`MicroEpsilon_scanCONTROL_850050.xml:2924`, `:3067` and `:3082`), each an
+/// `<Enumeration>` over the current one (`:3`, `:542`, `:565`): one over a
+/// register, two over an entry the document fixes, read-only.
+const ENUM_OVER_ENUM_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="GevDeviceClass">
+    <EnumEntry Name="Transmitter"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Receiver"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="Transceiver"><Value>2</Value></EnumEntry>
+    <EnumEntry Name="Peripheral"><Value>3</Value></EnumEntry>
+    <pValue>DeviceType</pValue>
+  </Enumeration>
+  <Enumeration Name="DeviceType">
+    <EnumEntry Name="Transmitter"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Receiver"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="Transceiver"><Value>2</Value></EnumEntry>
+    <EnumEntry Name="Peripheral"><Value>3</Value></EnumEntry>
+    <pValue>DeviceTypeReg</pValue>
+  </Enumeration>
+  <MaskedIntReg Name="DeviceTypeReg"><Address>0x4</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>WriteThrough</Cachable><LSB>3</LSB><MSB>1</MSB><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <Enumeration Name="GevSCPDirection">
+    <EnumEntry Name="Transmitter"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Receiver"><Value>1</Value></EnumEntry>
+    <pValue>DeviceStreamChannelType</pValue>
+  </Enumeration>
+  <Enumeration Name="DeviceStreamChannelType">
+    <ImposedAccessMode>RO</ImposedAccessMode>
+    <EnumEntry Name="Transmitter"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Receiver"><Value>1</Value></EnumEntry>
+    <Value>0</Value>
+  </Enumeration>
+  <Enumeration Name="GevSCPSBigEndian">
+    <EnumEntry Name="Big"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Little"><Value>1</Value></EnumEntry>
+    <pValue>DeviceStreamChannelEndianness</pValue>
+  </Enumeration>
+  <Enumeration Name="DeviceStreamChannelEndianness">
+    <ImposedAccessMode>RO</ImposedAccessMode>
+    <EnumEntry Name="Big"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Little"><Value>1</Value></EnumEntry>
+    <Value>1</Value>
+  </Enumeration>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn an_enumeration_over_an_enumeration_reads_its_entry() {
+    let mut nodemap = nodemap(ENUM_OVER_ENUM_XML);
+    // Bits 1 to 3 of a big-endian register, counted from the top: 0b010.
+    let io = MemIo::with(&[(0x4, be32(0x2000_0000))]);
+    let read = |name: &str| nodemap.get_enum(name, &io).expect(name);
+    assert_eq!(read("GevDeviceClass"), "Transceiver");
+    assert_eq!(read("GevSCPDirection"), "Transmitter");
+    assert_eq!(read("GevSCPSBigEndian"), "Little");
+    // The enumeration behind is read-only, and keeps its entry.
+    assert!(matches!(
+        nodemap.set_enum("GevSCPSBigEndian", "Big", &io),
+        Err(GenApiError::Access { .. })
+    ));
+    assert_eq!(
+        nodemap.get_enum("GevSCPSBigEndian", &io).expect("still"),
+        "Little"
+    );
+}
+
+/// `aravis_genicam.xml:105` and `:436`: a `<Converter>` over an
+/// `<Enumeration>` with an entry that is not available. `<FormulaTo>` turns
+/// `v` into `4 + v`.
+const CONVERTER_OVER_ENUM_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Converter Name="ConverterEnumeration"><FormulaTo> 4 + FROM</FormulaTo><FormulaFrom> 4 + TO</FormulaFrom><pValue>Enumeration</pValue></Converter>
+  <Integer Name="IntegerEnumeration"><pValue>Enumeration</pValue></Integer>
+  <Enumeration Name="Enumeration">
+    <EnumEntry Name="Entry0"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Entry1"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="EntryNotAvailable"><pIsAvailable>NotAvailable</pIsAvailable><Value>2</Value></EnumEntry>
+    <pValue>EnumerationValue</pValue>
+  </Enumeration>
+  <Integer Name="NotAvailable"><Value>0</Value></Integer>
+  <Integer Name="EnumerationValue"><Value>0</Value></Integer>
+</RegisterDescription>"#;
+
+/// A number written over an enumeration must be an entry's, and one that can
+/// be selected now. `IntegerEnumeration` is ours; the document has no such
+/// node.
+#[test]
+fn a_number_written_over_an_enumeration_selects_an_available_entry() {
+    let mut nodemap = nodemap(CONVERTER_OVER_ENUM_XML);
+    let io = MemIo::default();
+    let entry = |nodemap: &NodeMap| nodemap.get_enum("Enumeration", &io).expect("entry");
+
+    nodemap
+        .set_float("ConverterEnumeration", -3.0, &io)
+        .expect("4 - 3 = 1");
+    assert_eq!(entry(&nodemap), "Entry1");
+    nodemap
+        .set_integer("IntegerEnumeration", 0, &io)
+        .expect("0");
+    assert_eq!(entry(&nodemap), "Entry0");
+
+    assert!(matches!(
+        nodemap.set_integer("IntegerEnumeration", 2, &io),
+        Err(GenApiError::EnumEntryUnavailable { .. })
+    ));
+    assert!(matches!(
+        nodemap.set_integer("IntegerEnumeration", 7, &io),
+        Err(GenApiError::EnumValueUnknown { value: 7, .. })
+    ));
+    assert_eq!(entry(&nodemap), "Entry0");
+}
+
+/// Malformed: enumerations that take their value from each other. No document
+/// does this; it must be an error, not a stack overflow.
+#[test]
+fn a_reference_cycle_through_an_enumeration_is_an_error() {
+    let mut nodemap = nodemap(
+        r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="A"><EnumEntry Name="On"><Value>1</Value></EnumEntry><pValue>B</pValue></Enumeration>
+  <Enumeration Name="B"><EnumEntry Name="On"><Value>1</Value></EnumEntry><pValue>A</pValue></Enumeration>
+  <Integer Name="I"><pValue>E</pValue></Integer>
+  <Enumeration Name="E"><EnumEntry Name="On"><Value>1</Value></EnumEntry><pValue>I</pValue></Enumeration>
+</RegisterDescription>"#,
+    );
+    let io = MemIo::default();
+    for name in ["A", "E"] {
+        let err = nodemap.get_enum(name, &io).expect_err(name);
+        assert!(err.to_string().contains("cyclic"), "{err}");
+        let err = nodemap.set_enum(name, "On", &io).expect_err(name);
+        assert!(err.to_string().contains("cyclic"), "{err}");
+    }
+    assert!(nodemap.get_integer("I", &io).is_err());
+}
+
+/// Malformed: an entry's value comes from a register the same enumeration
+/// indexes, so reading the enumeration needs its own value.
+#[test]
+fn an_entry_value_indexed_by_its_own_enumeration_is_an_error() {
+    let nodemap = nodemap(
+        r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="Mode"><EnumEntry Name="Only"><pValue>ModeValue</pValue></EnumEntry><pValue>ModeReg</pValue></Enumeration>
+  <IntReg Name="ModeReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>BigEndian</Endianess></IntReg>
+  <IntReg Name="ModeValue"><Address>0x200</Address><pIndex Offset="4">Mode</pIndex><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Endianess>BigEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    let err = nodemap
+        .get_enum("Mode", &MemIo::default())
+        .expect_err("needs its own value");
+    assert!(err.to_string().contains("cyclic"), "{err}");
+}

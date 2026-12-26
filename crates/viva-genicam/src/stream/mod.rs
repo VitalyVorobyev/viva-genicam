@@ -514,6 +514,23 @@ async fn test_packet_arrives(
     Ok(test_packet_received(socket, size, PROBE_TIMEOUT).await)
 }
 
+/// Discard the datagrams already queued on `socket`. It is read directly, as
+/// tokio's `try_recv_from` knows only of those the runtime has noticed.
+fn discard_queued(socket: UdpSocket) -> std::io::Result<UdpSocket> {
+    // Far more than a receive buffer usually holds, and an end to it when a
+    // camera sends faster than this reads.
+    const AT_MOST: usize = 1 << 16;
+    let socket = socket.into_std()?;
+    // The longest datagram: on Windows, one longer than the buffer is an error.
+    let mut scratch = vec![0u8; MAX_PACKET_SIZE as usize];
+    for _ in 0..AT_MOST {
+        if socket.recv(&mut scratch).is_err() {
+            break;
+        }
+    }
+    UdpSocket::from_std(socket)
+}
+
 /// Whether the test packet of `size` arrives on `socket` within `wait`.
 ///
 /// The answer is the datagram whose UDP payload is `size` less the IPv4 and
@@ -619,9 +636,10 @@ impl<'a> StreamBuilder<'a> {
     /// `GevSCPSPacketSize` holds is assumed to reach the host.
     /// That is wrong on any path narrower than both endpoints
     /// ([#112](https://github.com/VitalyVorobyev/viva-genicam/issues/112)), so
-    /// the only good reason to disable it is a device that misbehaves when
-    /// asked for a test packet — in which case please open an issue, because
-    /// the probe is written to tolerate a device that simply ignores it.
+    /// disable it only for a size known to fit the path, or for a device that
+    /// misbehaves when asked for a test packet — in which case please open an
+    /// issue, because the probe is written to tolerate a device that simply
+    /// ignores it.
     pub fn probe(mut self, enable: bool) -> Self {
         self.probe = enable;
         self
@@ -748,7 +766,8 @@ impl<'a> StreamBuilder<'a> {
     /// In order: check the channel exists and that a requested packet delay
     /// can be converted, bind the socket (port 0 unless one was asked for),
     /// point the stream channel at it, negotiate the packet size, write
-    /// `GevSCPD` if asked, and read whether the camera supports resend.
+    /// `GevSCPD` if asked, read whether the camera supports resend, and
+    /// discard what has arrived meanwhile.
     pub async fn build(self) -> Result<Stream, GenicamError> {
         let iface = self.iface.ok_or(GenicamError::NoInterface)?;
         let host_ip = iface
@@ -872,6 +891,11 @@ impl<'a> StreamBuilder<'a> {
             "packet resend {}",
             if resend { "on" } else { "off" }
         );
+
+        // The camera may still have been sending an earlier acquisition when
+        // the channel was pointed at this socket. The probe discards that while
+        // it waits, but it does not run for every size, or when turned off.
+        let socket = discard_queued(socket).map_err(network("empty the stream socket"))?;
 
         let params = StreamParams {
             packet_size,
@@ -1027,6 +1051,8 @@ pub struct StreamOptions {
     rcvbuf_bytes: Option<usize>,
     packet_delay: Option<Duration>,
     resend: ResendPolicy,
+    // Negative, so that the derived `Default` leaves the probe on.
+    skip_probe: bool,
     monitor: bool,
     payload_size: Option<usize>,
     max_payload_size: Option<usize>,
@@ -1099,6 +1125,16 @@ impl StreamOptions {
     /// [`ResendPolicy::Auto`]).
     pub fn resend(mut self, policy: ResendPolicy) -> Self {
         self.resend = policy;
+        self
+    }
+
+    /// Whether to path-probe the packet size with GVSP test packets
+    /// ([`StreamBuilder::probe`]); on by default, under every packet-size
+    /// policy. Off, the camera is asked for no test packet and the stream
+    /// keeps the size its policy settles on (the camera's value where it
+    /// clamps a request), so that size must be one the path carries.
+    pub fn probe(mut self, enable: bool) -> Self {
+        self.skip_probe = !enable;
         self
     }
 
@@ -1282,7 +1318,8 @@ impl crate::GigeRegisterIo {
             // refuses those writes from an application without privilege.
             let mut builder = StreamBuilder::new(device)
                 .iface(iface)
-                .resend(options.resend);
+                .resend(options.resend)
+                .probe(!options.skip_probe);
             builder.packet_size_mode = options.packet_size;
             builder.packet_delay = options.packet_delay;
             if let Some(bytes) = options.rcvbuf_bytes {
@@ -1809,6 +1846,24 @@ impl Drop for FrameStream {
 mod tests {
     use super::*;
     use assembly::LeaderInfo;
+
+    /// Datagrams are discarded also when the runtime has not noticed them yet:
+    /// nothing is awaited between sending these and discarding them.
+    #[tokio::test]
+    async fn queued_datagrams_are_discarded_before_the_runtime_notices_them() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let to = receiver.local_addr().expect("address");
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        for len in [44, 8972] {
+            sender.send_to(&vec![0u8; len], to).expect("send");
+        }
+        let receiver = discard_queued(receiver).expect("discard");
+        let mut buf = [0u8; 64];
+        let left = tokio::time::timeout(Duration::from_millis(50), receiver.recv_from(&mut buf));
+        assert!(left.await.is_err(), "a datagram was left");
+    }
 
     /// SR-33: only a datagram of the test packet's size answers the probe.
     /// A GVSP leader of an acquisition still running — 44 bytes — once made

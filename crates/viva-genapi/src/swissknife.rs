@@ -264,7 +264,8 @@ pub enum EvalError {
     #[error("{0} is not a representable integer")]
     NotAnInteger(f64),
     /// A value depends on itself: through formula variables, `<pValue>`
-    /// delegation, or a predicate that reads the node it gates.
+    /// delegation, or a predicate that reads the node it gates. Or a write
+    /// leads back to a node it is passing through, by way of `<pValueCopy>`.
     #[error("cyclic dependency through {0}")]
     Cycle(String),
     /// A variable reads the `.Min`, `.Max` or `.Inc` of a node that declares

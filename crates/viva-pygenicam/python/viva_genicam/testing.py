@@ -43,6 +43,9 @@ class FakeGigeCamera:
     ``drop_packets`` lists ``(block_id, packet_id)`` pairs never sent — block
     ids count from 1 at each acquisition start. ``delay_ack`` maps a register
     address to the seconds the camera takes to acknowledge a command for it.
+    ``max_on_wire`` drops every stream packet, test packets included, larger
+    than that many bytes as ``GevSCPSPacketSize`` counts them (IP and UDP
+    headers too), as a network path narrower than both ends does.
 
     The fake reports its own state — :meth:`controller`, :meth:`peek`,
     :meth:`software_triggers`, :meth:`actions` — so a test can check what
@@ -59,6 +62,12 @@ class FakeGigeCamera:
     GROUP_MASK: int = _Native.GROUP_MASK
     #: The fake's MAC address, as discovery reports it.
     MAC: str = _Native.MAC
+    #: The serial number the fake reports in discovery.
+    SERIAL: str = _Native.SERIAL
+    #: The user-defined name the fake reports in discovery.
+    USER_NAME: str = _Native.USER_NAME
+    #: The device version the fake reports in discovery.
+    VERSION: str = _Native.VERSION
     #: Register addresses, by the feature or bootstrap register they hold.
     REGISTERS: Mapping[str, int] = _Native.REGISTERS
 
@@ -74,6 +83,7 @@ class FakeGigeCamera:
         packet_resend: bool = True,
         drop_packets: Optional[Sequence[tuple[int, int]]] = None,
         delay_ack: Optional[Mapping[int, float]] = None,
+        max_on_wire: Optional[int] = None,
     ) -> None:
         self._native = _Native(
             width,
@@ -85,6 +95,7 @@ class FakeGigeCamera:
             packet_resend,
             list(drop_packets) if drop_packets is not None else None,
             dict(delay_ack) if delay_ack is not None else None,
+            max_on_wire,
         )
 
     def start(self) -> None:

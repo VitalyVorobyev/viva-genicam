@@ -118,21 +118,10 @@ const EXPECTED_IGNORED: &[(&str, &str, &str)] = &[
         "every occurrence in the corpus is RW, which imposes nothing",
     ),
     // Known gaps, each with its backlog row.
-    ("Float", "Inc", "GA-43: a Float's increment is not enforced"),
-    (
-        "Float",
-        "pInc",
-        "GA-43: a Float's increment is not enforced",
-    ),
     (
         "Float",
         "Sign",
         "GA-18: the sign of a scaled Float's payload",
-    ),
-    (
-        "Integer",
-        "pValueCopy",
-        "GA-51: a write is not copied to <pValueCopy>",
     ),
     (
         "Integer",

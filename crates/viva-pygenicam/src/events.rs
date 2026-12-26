@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use viva_genicam::{Event, EventStream, GenicamError, U3vEventStream};
 
-use crate::errors::{parse_error, transport_error, IntoPyErr};
+use crate::errors::{parse_error, timeout_error, transport_error, IntoPyErr};
 use crate::frame::posix_secs;
 use crate::runtime::runtime;
 
@@ -120,7 +120,7 @@ impl PyEventStream {
         self.port
     }
 
-    /// Wait for the next event; raises `TransportError` when none arrives
+    /// Wait for the next event; raises `TimeoutError` when none arrives
     /// within `timeout_ms` (default 5 s).
     #[pyo3(signature = (timeout_ms = None))]
     fn next_event(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<PyEvent> {
@@ -131,14 +131,12 @@ impl PyEventStream {
         let event = py.detach(|| match stream.as_ref() {
             Events::Gige(stream) => runtime()
                 .block_on(async { tokio::time::timeout(to, stream.next()).await })
-                .map_err(|_| transport_error("timeout waiting for an event"))
+                .map_err(|_| timeout_error("timeout waiting for an event"))
                 .and_then(|res| res.into_py_err()),
             Events::U3v(stream) => match stream.next_blocking(to) {
                 Ok(Some(event)) => Ok(event),
                 Ok(None) => Err(transport_error("the event stream has ended")),
-                Err(GenicamError::Timeout(_)) => {
-                    Err(transport_error("timeout waiting for an event"))
-                }
+                Err(GenicamError::Timeout(_)) => Err(timeout_error("timeout waiting for an event")),
                 Err(err) => Err(err).into_py_err(),
             },
         })?;

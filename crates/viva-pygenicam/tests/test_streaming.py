@@ -102,3 +102,17 @@ def test_packet_delay_and_resend_options(camera):
     with camera.stream(packet_size=1500, packet_delay_ns=2000, resend=False) as frames:
         frame = frames.next_frame(timeout_ms=5000)
         assert frame is not None
+
+
+def test_a_frame_wait_that_runs_out_is_a_timeout_error(camera):
+    """``vg.TimeoutError`` is a ``TransportError``, so code that catches
+    ``TransportError`` still catches it. With the ``FrameStart`` trigger on
+    and no trigger sent, the fake sends no frame."""
+    camera.enable_trigger("FrameStart", "Software")
+    try:
+        with camera.stream(packet_size=1500) as frames:
+            with pytest.raises(vg.TimeoutError, match="timeout waiting for frame") as raised:
+                frames.next_frame(timeout_ms=300)
+    finally:
+        camera.disable_trigger("FrameStart")
+    assert isinstance(raised.value, vg.TransportError)

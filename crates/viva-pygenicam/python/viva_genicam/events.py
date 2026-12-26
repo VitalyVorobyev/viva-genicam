@@ -57,7 +57,7 @@ class EventStream:
     """Context manager and iterator over a camera's events.
 
     Open one with :meth:`Camera.events`. Iteration waits up to five seconds
-    for each event and raises ``TransportError`` if none comes;
+    for each event and raises ``vg.TimeoutError`` if none comes;
     :meth:`next_event` takes its own timeout.
     """
 
@@ -72,7 +72,7 @@ class EventStream:
         return self._native.port
 
     def next_event(self, timeout_ms: Optional[int] = None) -> Event:
-        """Wait for the next event; ``TransportError`` after ``timeout_ms``."""
+        """Wait for the next event; ``vg.TimeoutError`` after ``timeout_ms``."""
         return Event(self._native.next_event(timeout_ms))
 
     def close(self) -> None:

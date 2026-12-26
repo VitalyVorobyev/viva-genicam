@@ -6,9 +6,9 @@ use quick_xml::events::{BytesStart, Event};
 use super::{
     IndexedBuilder, NodeMetaBuilder, TAG_BIT, TAG_BYTE_ORDER, TAG_ENDIANESS, TAG_ENDIANNESS,
     TAG_INT_SWISS_KNIFE, TAG_LSB, TAG_LSB_MIXED, TAG_MASK, TAG_MSB, TAG_MSB_MIXED, TAG_P_ADDRESS,
-    TAG_P_INDEX, TAG_P_LENGTH, TAG_P_PORT, TAG_P_SELECTED, TAG_VALUE, handle_addressing_empty,
-    handle_addressing_start, handle_invalidator_start, handle_p_selected_start,
-    handle_predicate_start,
+    TAG_P_INDEX, TAG_P_LENGTH, TAG_P_PORT, TAG_P_SELECTED, TAG_P_VALUE, TAG_P_VALUE_COPY,
+    TAG_VALUE, handle_addressing_empty, handle_addressing_start, handle_invalidator_start,
+    handle_p_selected_start, handle_predicate_start,
 };
 use crate::builders::{AddressingBuilder, BitfieldBuilder};
 use crate::util::{
@@ -64,12 +64,8 @@ pub(crate) fn parse_integer(
             Ok(Event::Start(ref e))
                 if !is_register && indexed.handle_start(reader, e, parse_i64)? => {}
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "pValue" => {
-                    let text = read_text_start(reader, e)?;
-                    let target = text.trim();
-                    if !target.is_empty() {
-                        pvalue = Some(target.to_string());
-                    }
+                TAG_P_VALUE | TAG_P_VALUE_COPY => {
+                    meta_builder.handle_value_target(reader, e, &mut pvalue)?;
                 }
                 "pMax" => {
                     let text = read_text_start(reader, e)?;
@@ -346,6 +342,8 @@ pub(crate) fn parse_float(
     let mut pvalue = None;
     let mut p_min = None;
     let mut p_max = None;
+    let mut inc = None;
+    let mut p_inc = None;
     let mut byte_order: Option<ByteOrder> = None;
     let mut value = None;
     let mut indexed = IndexedBuilder::default();
@@ -361,12 +359,8 @@ pub(crate) fn parse_float(
             Ok(Event::Start(ref e))
                 if !is_float_reg && indexed.handle_start(reader, e, parse_f64)? => {}
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                "pValue" => {
-                    let text = read_text_start(reader, e)?;
-                    let target = text.trim();
-                    if !target.is_empty() {
-                        pvalue = Some(target.to_string());
-                    }
+                TAG_P_VALUE | TAG_P_VALUE_COPY => {
+                    meta_builder.handle_value_target(reader, e, &mut pvalue)?;
                 }
                 "pMin" => {
                     let text = read_text_start(reader, e)?;
@@ -404,6 +398,17 @@ pub(crate) fn parse_float(
                 "Max" => {
                     let text = read_text_start(reader, e)?;
                     max = Some(parse_f64(&text)?);
+                }
+                "Inc" => {
+                    let text = read_text_start(reader, e)?;
+                    inc = Some(parse_f64(&text)?);
+                }
+                "pInc" => {
+                    let text = read_text_start(reader, e)?;
+                    let target = text.trim();
+                    if !target.is_empty() {
+                        p_inc = Some(target.to_string());
+                    }
                 }
                 "Unit" => {
                     let text = read_text_start(reader, e)?;
@@ -495,6 +500,8 @@ pub(crate) fn parse_float(
         pvalue,
         p_min,
         p_max,
+        inc,
+        p_inc,
         value,
         indexed,
         encoding,

@@ -439,6 +439,18 @@ pub struct NodeMeta {
     /// (§2.8.10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polling_time_ms: Option<u64>,
+    /// `<pValueCopy>` targets, in declaration order: nodes that receive every
+    /// value written to this one (an `<Integer>`, `<Float>`, `<Enumeration>`
+    /// or `<Boolean>`). GenICam Standard v2.1.1 §2.8.5: "SetValue writes to
+    /// the pValue and the pValueCopy sub-nodes in the order in which they are
+    /// given".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_copies: Vec<String>,
+    /// How many of [`value_copies`](Self::value_copies), from the first, the
+    /// document gives before the node's `<pValue>`: those are written before
+    /// it, the others after. Zero without a `<pValue>`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copies_before_value: usize,
     /// Child elements the parser read past without interpreting them, by
     /// tag, in document order: `<Extension>`, `<DocuURL>`, or something that
     /// changes the value and is not supported yet. A child of an
@@ -447,6 +459,10 @@ pub struct NodeMeta {
     /// [`XmlModel::ignored`] lists them for a whole document.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// `<Cachable>`: whether a register's value may be answered from a cache.
@@ -1108,6 +1124,13 @@ pub enum NodeDecl {
         /// Node providing the dynamic maximum.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p_max: Option<String>,
+        /// `<Inc>`; `None` when the XML declares none. Reported, not verified
+        /// on writing (GenICam Standard v2.1.1 §2.8.9).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inc: Option<f64>,
+        /// Node providing the dynamic increment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        p_inc: Option<String>,
         /// `<Value>`: the start value of a floating `<Float>`, one with no
         /// register and no `<pValue>` (GenICam Standard v2.1.1 §2.8.9).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3059,6 +3082,54 @@ mod tests {
         assert_eq!(meta("A").ignored, vec!["Extension".to_string()]);
     }
 
+    /// GenICam Standard v2.1.1 §2.8.9: a `<Float>` declares `<Inc>` or
+    /// `<pInc>`, as an `<Integer>` does.
+    #[test]
+    fn a_float_keeps_its_increment() {
+        let model = parse_fragment(
+            r#"<Float Name="A"><Value>1</Value><Inc>0.5</Inc></Float>
+               <Float Name="B"><pValue>R</pValue><pInc>RInc</pInc></Float>"#,
+        );
+        let float = |name: &str| match model.nodes.iter().find(|n| n.name() == name) {
+            Some(NodeDecl::Float { inc, p_inc, .. }) => (*inc, p_inc.clone()),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(float("A"), (Some(0.5), None));
+        assert_eq!(float("B"), (None, Some("RInc".to_string())));
+        assert!(model.ignored().is_empty(), "{:?}", model.ignored());
+    }
+
+    /// GenICam Standard v2.1.1 §2.8.6: an entry takes every element of its
+    /// `<StructReg>` it does not declare itself, `<pIsImplemented>`,
+    /// `<pIsAvailable>` and `<pIsLocked>` included; one it declares wins.
+    #[test]
+    fn a_struct_entry_takes_its_predicates_from_itself_or_its_struct_reg() {
+        let model = parse_fragment(
+            r#"<StructReg Comment="R">
+                 <Address>0x10</Address><Length>4</Length><AccessMode>RW</AccessMode>
+                 <pIsAvailable>RegAvail</pIsAvailable><pIsLocked>RegLock</pIsLocked>
+                 <StructEntry Name="Inherits"><Bit>0</Bit></StructEntry>
+                 <StructEntry Name="Own">
+                   <pIsImplemented>OwnImpl</pIsImplemented><pIsAvailable>OwnAvail</pIsAvailable>
+                   <Bit>1</Bit>
+                 </StructEntry>
+               </StructReg>"#,
+        );
+        let predicates = |name: &str| match model.nodes.iter().find(|n| n.name() == name) {
+            Some(NodeDecl::Integer { predicates, .. }) => predicates.clone(),
+            other => panic!("{name}: {other:?}"),
+        };
+        let inherits = predicates("Inherits");
+        assert_eq!(inherits.p_is_implemented, None);
+        assert_eq!(inherits.p_is_available.as_deref(), Some("RegAvail"));
+        assert_eq!(inherits.p_is_locked.as_deref(), Some("RegLock"));
+        let own = predicates("Own");
+        assert_eq!(own.p_is_implemented.as_deref(), Some("OwnImpl"));
+        assert_eq!(own.p_is_available.as_deref(), Some("OwnAvail"));
+        assert_eq!(own.p_is_locked.as_deref(), Some("RegLock"));
+        assert!(model.ignored().is_empty(), "{:?}", model.ignored());
+    }
+
     /// GA-14: `<Streamable>` on every node kind that GenICam Standard v2.1.1
     /// §3.2 gives a Streamable default — the numeric, symbolic and string
     /// features, the register types and the struct entries. `No`, an absent
@@ -3261,6 +3332,60 @@ mod tests {
             NodeDecl::Integer { meta, .. } => meta,
             other => panic!("unexpected node: {other:?}"),
         }
+    }
+
+    /// GenICam Standard v2.1.1 §2.8.5: each `<pValueCopy>` is kept, in order,
+    /// on the node's metadata, and no longer read past.
+    #[test]
+    fn p_value_copies_are_kept_in_order() {
+        let model = parse_fragment(
+            r#"<Integer Name="I"><pValue>R</pValue><pValueCopy>A</pValueCopy><pValueCopy> B </pValueCopy><pValueCopy></pValueCopy></Integer>"#,
+        );
+        let meta = only_meta(&model);
+        assert_eq!(meta.value_copies, ["A", "B"]);
+        assert!(meta.ignored.is_empty(), "{:?}", meta.ignored);
+    }
+
+    /// §2.8.5: values are written "in the order in which they are given", so
+    /// the copies before the `<pValue>` are told from those after it, for
+    /// every element that takes a value. The TIS DMK 33GP2000e and 33GX174
+    /// give `ActionDeviceKey` its copy first.
+    #[test]
+    fn copies_before_the_p_value_are_counted() {
+        let targets = "<pValueCopy>A</pValueCopy><pValueCopy/><pValue>R</pValue>\
+                       <pValueCopy>B</pValueCopy>";
+        for (tag, own) in [
+            ("Integer", ""),
+            ("Float", ""),
+            ("Boolean", ""),
+            (
+                "Enumeration",
+                r#"<EnumEntry Name="Off"><Value>0</Value></EnumEntry>"#,
+            ),
+        ] {
+            let model = parse_fragment(&format!(r#"<{tag} Name="N">{own}{targets}</{tag}>"#));
+            let meta = model.nodes[0].meta();
+            assert_eq!(meta.value_copies, ["A", "B"], "{tag}");
+            assert_eq!(meta.copies_before_value, 1, "{tag}");
+            assert!(meta.ignored.is_empty(), "{tag}: {:?}", meta.ignored);
+        }
+        let model = parse_fragment(
+            r#"<Integer Name="I"><pValueCopy>A</pValueCopy><Value>0</Value></Integer>"#,
+        );
+        assert_eq!(only_meta(&model).value_copies, ["A"]);
+        assert_eq!(only_meta(&model).copies_before_value, 0, "no <pValue>");
+    }
+
+    /// A `<pValueCopy>` on an element whose copies are not written is
+    /// recorded as read past, not lost.
+    #[test]
+    fn a_copy_on_a_converter_is_recorded_as_ignored() {
+        let model = parse_fragment(
+            r#"<Converter Name="C"><FormulaTo>FROM</FormulaTo><FormulaFrom>TO</FormulaFrom><pValue>R</pValue><pValueCopy>A</pValueCopy></Converter>"#,
+        );
+        let meta = model.nodes[0].meta();
+        assert!(meta.value_copies.is_empty(), "{:?}", meta.value_copies);
+        assert_eq!(meta.ignored, ["pValueCopy"]);
     }
 
     /// Regression for issue #122: The Imaging Source's DMK 33GP2000e ships its

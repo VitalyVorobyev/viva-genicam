@@ -120,7 +120,7 @@ pub enum GenApiError {
         /// The text as given.
         text: String,
     },
-    /// The value is outside what the node accepts. Nothing was written.
+    /// The value is outside what the node accepts. Nothing was written to it.
     #[error("{name}: {value} {violation}")]
     Range {
         /// The node.
@@ -258,7 +258,8 @@ pub enum GenApiError {
         value: i64,
     },
     /// The enumeration entry exists but cannot be selected now: its
-    /// `pIsImplemented` or `pIsAvailable` reads false. Nothing was written.
+    /// `pIsImplemented` or `pIsAvailable` reads false. Nothing was written to
+    /// it.
     #[error("enum {node}'s entry {entry} is not available now")]
     EnumEntryUnavailable {
         /// The enumeration.

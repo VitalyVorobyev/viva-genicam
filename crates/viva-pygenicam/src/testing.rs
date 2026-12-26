@@ -54,6 +54,7 @@ struct Behaviour {
     packet_resend: bool,
     drop_packets: Vec<(u64, u32)>,
     delay_ack: Vec<(u64, Duration)>,
+    max_on_wire: Option<u32>,
 }
 
 #[pyclass(name = "FakeGigeCamera", module = "viva_genicam._native")]
@@ -89,6 +90,18 @@ impl PyFakeGigeCamera {
     /// The fake's group mask: an action command's mask must share a bit.
     #[classattr]
     const GROUP_MASK: u32 = viva_fake_gige::FAKE_GROUP_MASK;
+
+    /// The serial number the fake reports in discovery.
+    #[classattr]
+    const SERIAL: &'static str = viva_fake_gige::FAKE_SERIAL;
+
+    /// The user-defined name the fake reports in discovery.
+    #[classattr]
+    const USER_NAME: &'static str = viva_fake_gige::FAKE_USER_NAME;
+
+    /// The device version the fake reports in discovery.
+    #[classattr]
+    const VERSION: &'static str = viva_fake_gige::FAKE_VERSION;
 
     /// The fake's MAC address, as discovery reports it.
     #[classattr]
@@ -156,6 +169,7 @@ impl PyFakeGigeCamera {
         packet_resend = true,
         drop_packets = None,
         delay_ack = None,
+        max_on_wire = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -168,6 +182,7 @@ impl PyFakeGigeCamera {
         packet_resend: bool,
         drop_packets: Option<Vec<(u64, u32)>>,
         delay_ack: Option<HashMap<u64, f64>>,
+        max_on_wire: Option<u32>,
     ) -> PyResult<Self> {
         let ip: Ipv4Addr = bind_ip
             .parse()
@@ -195,6 +210,7 @@ impl PyFakeGigeCamera {
                 packet_resend,
                 drop_packets: drop_packets.unwrap_or_default(),
                 delay_ack,
+                max_on_wire,
             },
             handle: None,
         })
@@ -233,6 +249,9 @@ impl PyFakeGigeCamera {
                     .packet_script(script);
                 for &(addr, delay) in &behaviour.delay_ack {
                     builder = builder.delay_ack(addr, delay);
+                }
+                if let Some(max) = behaviour.max_on_wire {
+                    builder = builder.max_on_wire(max);
                 }
                 builder.build().await
             })

@@ -19,6 +19,14 @@ def test_a_u3v_stream_starts_and_stops_the_camera():
     assert not fake.acquiring(), "closing the stream stopped it"
 
 
+def test_a_u3v_stream_has_no_packet_size():
+    """``packet_size`` is a GVSP packet's; USB3 Vision has none."""
+    fake = FakeU3vCamera(width=64, height=48)
+    camera = fake.connect()
+    with camera.stream() as frames:
+        assert frames.packet_size is None
+
+
 def test_monitor_is_refused_on_usb3_vision():
     """USB3 Vision has no read-only access to a camera another application
     controls: one application opens the device. A monitor stream would wait
@@ -57,3 +65,12 @@ def test_u3v_events_arrive_from_the_event_interface():
     assert features["EventExposureEnd"] == str(0x9001)
     assert int(features["EventExposureEndTimestamp"]) == event.ts_dev
     events.close()
+
+
+def test_a_u3v_event_wait_that_runs_out_is_a_timeout_error():
+    """With no stream open the fake sends no event."""
+    camera = FakeU3vCamera(width=64, height=48).connect()
+    with camera.events(["ExposureEnd"]) as events:
+        with pytest.raises(vg.TimeoutError, match="timeout waiting for an event"):
+            events.next_event(timeout_ms=200)
+

@@ -463,6 +463,40 @@ async fn incomplete_frames_are_delivered_only_when_asked() {
     );
 }
 
+/// A trailer whose packet id is one too low, and a last data packet that is
+/// lost: the frame is short of its image, so it is incomplete. With the packet
+/// only overtaken by that trailer, the frame is whole.
+#[tokio::test]
+async fn a_trailer_id_one_too_low_does_not_hide_a_lost_packet() {
+    let mut h = Harness::new(576);
+    h.stream.set_deliver_incomplete(true);
+    let low = |id: u64| {
+        let mut block = small_block(id);
+        let mut trailer = block.pop().expect("the trailer");
+        trailer.bytes[7] -= 1;
+        block.insert(block.len() - 1, trailer);
+        block
+    };
+    let mut lost = low(1);
+    lost.pop();
+    h.send(&lost);
+    h.send(&low(2));
+    for status in [
+        FrameStatus::Incomplete { missing_packets: 1 },
+        FrameStatus::Complete,
+    ] {
+        let frame = tokio::time::timeout(WAIT, h.stream.next_frame())
+            .await
+            .expect("a frame arrives")
+            .expect("stream error")
+            .expect("stream ended");
+        assert_eq!(frame.status, status);
+        assert_eq!(frame.expected_size.map(|s| s >= 32 * 32), Some(true));
+    }
+    let stats = h.stream.stats();
+    assert_eq!((stats.packets_missing, stats.packets_ignored()), (1, 0));
+}
+
 /// A consumer that falls behind loses the oldest frames, counted as
 /// backpressure, and receives the newest four.
 #[test]
@@ -639,9 +673,7 @@ struct Request {
 impl ControlPort {
     fn new() -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind control port");
-        socket
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .expect("read timeout");
+        socket.set_nonblocking(true).expect("non-blocking");
         Self { socket }
     }
 
@@ -654,10 +686,21 @@ impl ControlPort {
 
     /// The next request within `within`, its raw bytes checked against the
     /// header every `PACKETRESEND_CMD` carries.
+    ///
+    /// It waits for readiness, as the receive thread does, and not with a
+    /// receive timeout: on Windows a datagram that arrives as the timeout
+    /// fires can be lost (ADR-0025).
     fn next(&self, within: Duration) -> Option<(Request, Vec<u8>)> {
         let deadline = Instant::now() + within;
         let mut buf = [0u8; 2048];
-        while Instant::now() < deadline {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            if !viva_genicam::gige::wait_readable(&self.socket, left).expect("wait") {
+                continue;
+            }
             let Ok((len, from)) = self.socket.recv_from(&mut buf) else {
                 continue;
             };
@@ -695,7 +738,6 @@ impl ControlPort {
             };
             return Some((request, bytes));
         }
-        None
     }
 }
 
@@ -932,9 +974,11 @@ async fn a_packet_refusal_does_not_cancel_its_neighbours_recovery() {
         bytes: vec![0x80, 0x0C, 0x00, 0x09, 0x03, 0x00, 0x00, 0x03],
     };
     h.send(&[refused.clone(), refused]);
+    // Each is checked before the next is awaited, so a failure names the one
+    // that did not come.
     let (left, _) = control.next(WAIT).expect("retry before refused packet");
-    let (right, _) = control.next(WAIT).expect("retry after refused packet");
     assert_eq!((left.first, left.last), (2, 2));
+    let (right, _) = control.next(WAIT).expect("retry after refused packet");
     assert_eq!((right.first, right.last), (4, 4));
     h.send(&[datagrams[2].clone(), datagrams[4].clone()]);
     let frame = tokio::time::timeout(WAIT, h.stream.next_frame())

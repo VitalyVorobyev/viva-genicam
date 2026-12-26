@@ -14,7 +14,7 @@ use viva_genicam::{
 };
 
 use crate::camera::{lock_open, GigeCamera, U3vCamera};
-use crate::errors::{genicam_error, parse_error, transport_error, IntoPyErr};
+use crate::errors::{genicam_error, parse_error, timeout_error, IntoPyErr};
 use crate::evs::PyEvsBlock;
 use crate::frame::PyFrame;
 
@@ -32,13 +32,17 @@ pub(crate) struct PyFrameStream {
     inner: Option<StreamInner>,
     /// Default per-frame timeout when `__next__` is called with no argument.
     default_timeout: Duration,
+    /// The GVSP packet size the stream opened with; `None` on USB3 Vision.
+    packet_size: Option<u32>,
 }
 
 impl PyFrameStream {
     fn gige(stream: FrameStream) -> Self {
+        let packet_size = Some(stream.params().packet_size);
         Self {
             inner: Some(StreamInner::Gige(Box::new(stream))),
             default_timeout: Duration::from_secs(5),
+            packet_size,
         }
     }
 
@@ -46,6 +50,7 @@ impl PyFrameStream {
         Self {
             inner: Some(StreamInner::U3v(Box::new(stream))),
             default_timeout: Duration::from_secs(5),
+            packet_size: None,
         }
     }
 
@@ -73,10 +78,11 @@ pub(crate) enum PyBlock {
     Evs(PyEvsBlock),
 }
 
-/// A blocking read's result, its timeout as Python's `TransportError`.
+/// A blocking read's result, its timeout as `viva_genicam.TimeoutError`, a
+/// `TransportError`.
 fn timed<T>(result: Result<T, GenicamError>) -> PyResult<T> {
     match result {
-        Err(GenicamError::Timeout(_)) => Err(transport_error("timeout waiting for frame")),
+        Err(GenicamError::Timeout(_)) => Err(timeout_error("timeout waiting for frame")),
         other => other.into_py_err(),
     }
 }
@@ -179,6 +185,13 @@ impl PyFrameStream {
         }
     }
 
+    /// The GVSP packet size the stream receives, in bytes
+    /// (`GevSCPSPacketSize`); `None` on USB3 Vision.
+    #[getter]
+    fn packet_size(&self) -> Option<u32> {
+        self.packet_size
+    }
+
     /// Close the stream (Python context manager / explicit shutdown).
     fn close(&mut self, py: Python<'_>) {
         if let Some(inner) = self.inner.take() {
@@ -209,6 +222,7 @@ pub(crate) struct GigeStreamRequest {
     pub resend: bool,
     pub deliver_incomplete: bool,
     pub monitor: bool,
+    pub probe: bool,
 }
 
 pub(crate) fn build_gige_stream(
@@ -226,6 +240,7 @@ pub(crate) fn build_gige_stream(
         resend,
         deliver_incomplete,
         monitor,
+        probe,
     } = request;
     if auto_packet_size && packet_size.is_some() {
         return Err(parse_error(
@@ -275,6 +290,7 @@ pub(crate) fn build_gige_stream(
         if !resend {
             options = options.resend(ResendPolicy::Off);
         }
+        options = options.probe(probe);
         let mut stream = cam.open_stream(options).into_py_err()?;
         stream.set_deliver_incomplete(deliver_incomplete);
         Ok::<_, PyErr>(stream)

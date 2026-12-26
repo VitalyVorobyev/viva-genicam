@@ -175,10 +175,10 @@ Application code opens streams through `viva-genicam`, not this crate directly:
 
 `Camera::open_stream` takes a `StreamOptions` (`iface`, `packet_size`,
 `auto_packet_size`, `multicast`, `destination_port`, `packet_delay`, `resend`,
-`rcvbuf_bytes`). The lower-level `StreamBuilder` (in `viva_genicam::stream`)
-adds `dest`, `target_mtu`, `probe` and `channel`, for a stream built on a
-`GigeDevice` of your own; `FrameStream::new` then starts the receive engine on
-it.
+`probe`, `rcvbuf_bytes`). The lower-level `StreamBuilder` (in
+`viva_genicam::stream`) adds `dest`, `target_mtu` and `channel`, for a stream
+built on a `GigeDevice` of your own; `FrameStream::new` then starts the receive
+engine on it.
 
 Either way the socket is bound first, to a port the operating system picks
 unless `destination_port` names one, and that port is what the stream channel

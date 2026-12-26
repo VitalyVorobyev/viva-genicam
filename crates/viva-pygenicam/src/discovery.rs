@@ -25,6 +25,15 @@ pub(crate) struct PyGigeDeviceInfo {
     manufacturer: Option<String>,
     #[pyo3(get)]
     model: Option<String>,
+    /// The serial number as printed on the device.
+    #[pyo3(get)]
+    serial: Option<String>,
+    /// The user-programmable device name.
+    #[pyo3(get)]
+    user_name: Option<String>,
+    /// The device version string.
+    #[pyo3(get)]
+    version: Option<String>,
     pub(crate) inner: gige::DeviceInfo,
 }
 
@@ -42,6 +51,9 @@ impl From<gige::DeviceInfo> for PyGigeDeviceInfo {
             mac,
             manufacturer: info.manufacturer.clone(),
             model: info.model.clone(),
+            serial: info.serial.clone(),
+            user_name: info.user_name.clone(),
+            version: info.version.clone(),
             inner: info,
         }
     }
@@ -51,8 +63,15 @@ impl From<gige::DeviceInfo> for PyGigeDeviceInfo {
 impl PyGigeDeviceInfo {
     fn __repr__(&self) -> String {
         format!(
-            "GigeDeviceInfo(ip={:?}, mac={:?}, manufacturer={:?}, model={:?})",
-            self.ip, self.mac, self.manufacturer, self.model
+            "GigeDeviceInfo(ip={:?}, mac={:?}, manufacturer={:?}, model={:?}, serial={:?}, \
+             user_name={:?}, version={:?})",
+            self.ip,
+            self.mac,
+            self.manufacturer,
+            self.model,
+            self.serial,
+            self.user_name,
+            self.version,
         )
     }
 }

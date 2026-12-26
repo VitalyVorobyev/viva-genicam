@@ -287,7 +287,8 @@ ever *lowers*, so it cannot override a size you chose — it can only refuse to
 stream at one the path drops, which is undetectable from either endpoint's
 registers. A device that answers no test packet keeps its size unchanged, so
 cameras that do not implement the mechanism are not walked down to 1500.
-`StreamBuilder::probe(false)` turns it off and makes preserve literal.
+`StreamOptions::probe(false)` (Python: `probe=False`) turns it off and makes
+preserve literal.
 
 Cameras **clamp** a packet size they cannot honour, and the write succeeds when
 they do — nothing on the wire distinguishes "accepted" from "accepted and

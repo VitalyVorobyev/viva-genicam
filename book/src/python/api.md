@@ -23,6 +23,9 @@ class GigeDeviceInfo:
     manufacturer: Optional[str]
     model: Optional[str]
     transport: Literal["gige"]
+    serial: Optional[str]
+    user_name: Optional[str]
+    version: Optional[str]
 
 @dataclass(frozen=True)
 class U3vDeviceInfo:
@@ -173,6 +176,7 @@ class Camera:
         resend: bool = True,
         deliver_incomplete: bool = False,
         monitor: bool = False,
+        probe: bool = True,
     ) -> FrameStream: ...
 
 class ControlState(str, Enum):
@@ -248,6 +252,7 @@ class FrameStream:
     def next_frame(self, timeout_ms: Optional[int] = None) -> Optional[Frame]: ...
     def next_block(self, timeout_ms: Optional[int] = None) -> Frame | EvsBlock | None: ...
     def stats(self) -> StreamStats: ...             # GigE
+    packet_size: Optional[int]                      # GigE: the size it got, after any probe
     def close(self) -> None: ...
 ```
 
@@ -356,6 +361,7 @@ class FakeGigeCamera:
         packet_resend: bool = True,
         drop_packets: Optional[Sequence[tuple[int, int]]] = None,  # (block, packet)
         delay_ack: Optional[Mapping[int, float]] = None,           # address -> seconds
+        max_on_wire: Optional[int] = None,     # drop stream packets above this size
     ) -> None: ...
     def start(self) -> None: ...
     def stop(self) -> None: ...
@@ -376,6 +382,7 @@ class FakeGigeCamera:
     def writes(self) -> int: ...
     REGISTERS: Mapping[str, int]                     # its register map
     DEVICE_KEY: int; GROUP_KEY: int; GROUP_MASK: int; MAC: str
+    SERIAL: str; USER_NAME: str; VERSION: str        # what discovery reports
 ```
 
 An in-process fake GigE Vision camera, for tests and demos without hardware.
@@ -403,6 +410,7 @@ An in-process fake USB3 Vision camera. No USB enumeration finds it, so
 GenicamError                      # base class
 ├── GenApiError
 ├── TransportError
+│   └── TimeoutError              # a frame or event wait ran out
 ├── ParseError
 ├── MissingChunkFeatureError
 └── UnsupportedPixelFormatError

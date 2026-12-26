@@ -106,6 +106,8 @@ pub(crate) fn embedded_knives(element: &str) -> Result<Vec<NodeDecl>, XmlError> 
 pub(crate) const TAG_VALUE: &str = "Value";
 /// XML element referencing another node supplying the value at runtime.
 pub(crate) const TAG_P_VALUE: &str = "pValue";
+/// XML element naming a node that also receives every value written.
+pub(crate) const TAG_P_VALUE_COPY: &str = "pValueCopy";
 /// XML element specifying a user friendly label.
 pub(crate) const TAG_DISPLAY_NAME: &str = "DisplayName";
 /// XML element for node visibility level.
@@ -435,6 +437,10 @@ pub(crate) struct NodeMetaBuilder {
     pub streamable: bool,
     pub cachable: Option<crate::CachingMode>,
     pub polling_time_ms: Option<u64>,
+    /// `<pValueCopy>` targets, as [`NodeMeta::value_copies`](crate::NodeMeta::value_copies).
+    pub value_copies: Vec<String>,
+    /// How many of them were read before the `<pValue>`; `None` until one is.
+    copies_before_value: Option<usize>,
     /// Child elements read past, as [`NodeMeta::ignored`](crate::NodeMeta::ignored).
     pub ignored: Vec<String>,
 }
@@ -508,6 +514,34 @@ impl NodeMetaBuilder {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Read a `<pValue>` into `p_value`, or a `<pValueCopy>`: for the parsers
+    /// of the nodes a value is written to. Both go through here because a
+    /// write follows the order they are given in (GenICam Standard v2.1.1
+    /// §2.8.5).
+    ///
+    /// Any other parser leaves a `<pValueCopy>` to
+    /// [`NodeMetaBuilder::handle_or_ignore`], which records it as read past.
+    pub(crate) fn handle_value_target(
+        &mut self,
+        reader: &mut Reader<&[u8]>,
+        event: &BytesStart<'_>,
+        p_value: &mut Option<String>,
+    ) -> Result<(), XmlError> {
+        let text = read_text_start(reader, event)?;
+        let target = text.trim();
+        if target.is_empty() {
+            return Ok(());
+        }
+        if event.name().as_ref() == TAG_P_VALUE_COPY {
+            self.value_copies.push(target.to_string());
+        } else {
+            self.copies_before_value
+                .get_or_insert(self.value_copies.len());
+            *p_value = Some(target.to_string());
+        }
+        Ok(())
     }
 
     /// Handle a start element as a metadata tag, or read past it and record
@@ -588,12 +622,15 @@ impl NodeMetaBuilder {
             streamable: self.streamable,
             cachable: self.cachable,
             polling_time_ms: self.polling_time_ms,
+            value_copies: self.value_copies,
+            copies_before_value: self.copies_before_value.unwrap_or(0),
             ignored: self.ignored,
         }
     }
 }
 
-/// The tags [`NodeMetaBuilder::handle_start`] reads.
+/// The tags [`NodeMetaBuilder::handle_start`] reads, and `<pValueCopy>`: an
+/// empty one names no node to copy to.
 fn is_meta_tag(tag: &str) -> bool {
     matches!(
         tag,
@@ -607,6 +644,7 @@ fn is_meta_tag(tag: &str) -> bool {
             | TAG_CACHABLE
             | TAG_CACHEABLE
             | TAG_POLLING_TIME
+            | TAG_P_VALUE_COPY
     )
 }
 

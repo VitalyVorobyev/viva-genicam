@@ -6,9 +6,10 @@
 //! XML in the test, never from the code under test. The GenICam Standard
 //! v2.1.1 sections each test pins are named in its comment.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+use viva_genapi::swissknife::EvalError;
 use viva_genapi::{FeatureValue, GenApiError, NodeMap, RegisterIo, ValueRange};
 
 /// Register memory that records every write in order. A read of an address
@@ -18,6 +19,8 @@ struct MemIo {
     regs: RefCell<HashMap<u64, Vec<u8>>>,
     writes: RefCell<Vec<(u64, Vec<u8>)>>,
     reads: RefCell<Vec<u64>>,
+    /// The address whose writes the device refuses.
+    refused: Cell<Option<u64>>,
 }
 
 impl MemIo {
@@ -65,6 +68,9 @@ impl RegisterIo for MemIo {
     }
 
     fn write(&self, addr: u64, data: &[u8]) -> Result<(), GenApiError> {
+        if self.refused.get() == Some(addr) {
+            return Err(GenApiError::io("the device refused the write"));
+        }
         self.regs.borrow_mut().insert(addr, data.to_vec());
         self.writes.borrow_mut().push((addr, data.to_vec()));
         Ok(())
@@ -1288,4 +1294,899 @@ fn an_embedded_intswissknife_is_an_address_term() {
         0xABCD
     );
     assert!(nodemap.skipped().is_empty(), "{:?}", nodemap.skipped());
+}
+
+// ── A string longer than its register ───────────────────────────────────────
+
+/// A `<StringReg>` of 16 bytes, and a `<String>` over it.
+const STRING_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <String Name="Label"><pValue>LabelReg</pValue></String>
+  <StringReg Name="LabelReg"><Address>0x100</Address><Length>16</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></StringReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// A value longer than the register is refused whole, instead of the device
+/// keeping its first 16 bytes; one that fills the register exactly is kept.
+#[test]
+fn a_string_longer_than_its_register_is_refused() {
+    let mut nodemap = nodemap(STRING_XML);
+    let io = MemIo::default();
+    let err = nodemap
+        .set_string("Label", "0123456789ABCDEFG", &io)
+        .expect_err("17 bytes into 16");
+    assert!(matches!(err, GenApiError::InvalidText { .. }), "{err}");
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+
+    nodemap
+        .set_string("Label", "0123456789ABCDEF", &io)
+        .expect("16 bytes into 16");
+    assert_eq!(io.writes_to(0x100), vec![b"0123456789ABCDEF".to_vec()]);
+    // Bytes, not characters: 9 two-byte characters need 18.
+    assert!(nodemap.set_string("Label", "ééééééééé", &io).is_err());
+}
+
+// ── A float's increment ─────────────────────────────────────────────────────
+
+/// An `ExposureTime` shape: a `<Float>` whose bounds
+/// and increment are registers. GenICam Standard
+/// v2.1.1 §2.8.9 gives a `<Float>` an `<Inc>` or `<pInc>` that is reported and
+/// not verified on writing.
+const FLOAT_INC_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Float Name="Exposure"><pValue>ExposureReg</pValue><pMin>MinReg</pMin><pMax>MaxReg</pMax><pInc>IncReg</pInc></Float>
+  <Float Name="Fixed"><Value>1</Value><Min>0</Min><Max>10</Max><Inc>0.25</Inc></Float>
+  <FloatReg Name="ExposureReg"><Address>0x100</Address><Length>8</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="MinReg"><Address>0x108</Address><Length>8</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="MaxReg"><Address>0x110</Address><Length>8</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="IncReg"><Address>0x118</Address><Length>8</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn a_float_reports_its_increment() {
+    let mut nodemap = nodemap(FLOAT_INC_XML);
+    let io = MemIo::with(&[
+        (0x108, 50.0f64.to_le_bytes().to_vec()),
+        (0x110, 1000.0f64.to_le_bytes().to_vec()),
+        (0x118, 12.5f64.to_le_bytes().to_vec()),
+    ]);
+    let range = |nodemap: &NodeMap, name: &str| {
+        nodemap
+            .feature_state(name, &io)
+            .expect("state")
+            .range
+            .expect("range")
+    };
+    assert_eq!(range(&nodemap, "Exposure").inc, Some(12.5));
+    assert_eq!(range(&nodemap, "Fixed").inc, Some(0.25));
+    let declared = nodemap.node("Fixed").expect("node").inc();
+    assert!(matches!(declared, Some(viva_genapi::Value::Float(inc)) if inc == 0.25));
+
+    // Not verified on writing: an off-increment write is accepted.
+    nodemap.set_float("Exposure", 61.0, &io).expect("write");
+    assert_eq!(io.writes_to(0x100), vec![61.0f64.to_le_bytes().to_vec()]);
+}
+
+// ── <StructEntry> predicates ────────────────────────────────────────────────
+
+/// An inquiry register whose bits say whether a second register's field is
+/// implemented and available, as the version entries of some cameras do (GenICam Standard v2.1.1 §2.8.6: an
+/// entry is a node of its own, with the predicates it declares). `Guarded`
+/// declares them on the entry; `Shared` on its `<StructReg>`.
+const STRUCT_ENTRY_PREDICATES_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <StructReg Comment="Inq">
+    <Address>0x800</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort>
+    <Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess>
+    <StructEntry Name="Impl"><Bit>0</Bit></StructEntry>
+    <StructEntry Name="Avail"><Bit>1</Bit></StructEntry>
+    <StructEntry Name="Lock"><Bit>2</Bit></StructEntry>
+  </StructReg>
+  <StructReg Comment="Guarded">
+    <Address>0x810</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort>
+    <Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess>
+    <StructEntry Name="Guarded">
+      <pIsImplemented>Impl</pIsImplemented><pIsAvailable>Avail</pIsAvailable><pIsLocked>Lock</pIsLocked>
+      <LSB>0</LSB><MSB>7</MSB>
+    </StructEntry>
+  </StructReg>
+  <StructReg Comment="Shared">
+    <Address>0x820</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort>
+    <Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess>
+    <pIsAvailable>Avail</pIsAvailable>
+    <StructEntry Name="Shared"><LSB>0</LSB><MSB>7</MSB></StructEntry>
+  </StructReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn a_struct_entrys_own_predicates_gate_its_availability_and_writes() {
+    let mut nodemap = nodemap(STRUCT_ENTRY_PREDICATES_XML);
+    let io = MemIo::default();
+
+    // 0b000: not implemented.
+    io.device_sets(0x800, &0u32.to_le_bytes());
+    assert!(!nodemap.is_implemented("Guarded", &io).unwrap());
+    assert!(!nodemap.is_available("Guarded", &io).unwrap());
+
+    // 0b001: implemented, not available.
+    io.device_sets(0x800, &1u32.to_le_bytes());
+    assert!(nodemap.is_implemented("Guarded", &io).unwrap());
+    assert!(!nodemap.is_available("Guarded", &io).unwrap());
+    assert!(matches!(
+        nodemap.set_integer("Guarded", 9, &io),
+        Err(GenApiError::Unavailable(_))
+    ));
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+
+    // 0b011: available, writable.
+    io.device_sets(0x800, &3u32.to_le_bytes());
+    assert!(nodemap.is_available("Guarded", &io).unwrap());
+    nodemap.set_integer("Guarded", 9, &io).expect("write");
+    assert_eq!(io.writes_to(0x810).len(), 1);
+
+    // 0b111: locked by `Lock`.
+    io.device_sets(0x800, &7u32.to_le_bytes());
+    assert!(matches!(
+        nodemap.set_integer("Guarded", 10, &io),
+        Err(GenApiError::Locked { .. })
+    ));
+}
+
+#[test]
+fn a_struct_entry_without_predicates_takes_its_struct_regs() {
+    let mut nodemap = nodemap(STRUCT_ENTRY_PREDICATES_XML);
+    let io = MemIo::default();
+    io.device_sets(0x800, &1u32.to_le_bytes());
+    assert!(!nodemap.is_available("Shared", &io).unwrap());
+    assert!(matches!(
+        nodemap.set_integer("Shared", 1, &io),
+        Err(GenApiError::Unavailable(_))
+    ));
+    io.device_sets(0x800, &3u32.to_le_bytes());
+    assert!(nodemap.is_available("Shared", &io).unwrap());
+    nodemap.set_integer("Shared", 1, &io).expect("write");
+}
+
+// ── Availability through <pValue> ───────────────────────────────────────────
+
+/// A feature over a register the device reports unavailable, such as
+/// `DeviceVendorName` over its register: the predicates sit on the register, the feature declares
+/// none. A node's access combines with that of the node it takes its value
+/// from, so the feature is unavailable too.
+const CHAINED_AVAILABILITY_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Inq0"><Value>0</Value></Integer>
+  <Integer Name="Inq1"><Value>1</Value></Integer>
+  <Integer Name="Level"><pValue>LevelReg</pValue></Integer>
+  <IntReg Name="LevelReg">
+    <pIsImplemented>Impl</pIsImplemented><pIsAvailable>Avail</pIsAvailable>
+    <Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess>
+  </IntReg>
+  <Integer Name="Impl"><pValue>ImplReg</pValue></Integer>
+  <Integer Name="Avail"><pValue>AvailReg</pValue></Integer>
+  <IntReg Name="ImplReg"><Address>0x800</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="AvailReg"><Address>0x804</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn a_feature_over_an_unavailable_register_is_unavailable() {
+    let mut nodemap = nodemap(CHAINED_AVAILABILITY_XML);
+    let io = MemIo::default();
+
+    // Not implemented: the register's `pIsImplemented` reads 0.
+    assert!(!nodemap.is_implemented("Level", &io).unwrap());
+    assert!(!nodemap.is_available("Level", &io).unwrap());
+
+    // Implemented, not available.
+    io.device_sets(0x800, &1u32.to_le_bytes());
+    assert!(nodemap.is_implemented("Level", &io).unwrap());
+    assert!(!nodemap.is_available("Level", &io).unwrap());
+    let state = nodemap.feature_state("Level", &io).expect("state");
+    assert!(state.is_implemented && !state.is_available);
+    assert!(matches!(
+        nodemap.set_integer("Level", 5, &io),
+        Err(GenApiError::Unavailable(_))
+    ));
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+
+    // Available.
+    io.device_sets(0x804, &1u32.to_le_bytes());
+    assert!(nodemap.is_available("Level", &io).unwrap());
+    nodemap.set_integer("Level", 5, &io).expect("write");
+    assert_eq!(io.writes_to(0x100), vec![5u32.to_le_bytes().to_vec()]);
+}
+
+// ── An enumeration as an index ──────────────────────────────────────────────
+
+/// A selector declared as an `<Enumeration>` indexes both a register address
+/// and a table of values, as the timing selector of a frame grabber does. The
+/// entries' values are not the entry positions.
+const ENUM_INDEX_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="Selector">
+    <EnumEntry Name="First"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="Third"><Value>3</Value></EnumEntry>
+    <pValue>SelectorReg</pValue>
+  </Enumeration>
+  <IntReg Name="SelectorReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="PerSelector"><Address>0x400</Address><pIndex Offset="4">Selector</pIndex><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <Integer Name="Indexed">
+    <pIndex>Selector</pIndex>
+    <ValueIndexed Index="1">10</ValueIndexed>
+    <ValueIndexed Index="3">30</ValueIndexed>
+    <ValueDefault>-1</ValueDefault>
+  </Integer>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn an_enumeration_can_index_a_register_address() {
+    let mut nodemap = nodemap(ENUM_INDEX_XML);
+    let io = MemIo::with(&[
+        (0x100, 3u32.to_le_bytes().to_vec()),
+        (0x404, 11u32.to_le_bytes().to_vec()),
+        (0x40C, 33u32.to_le_bytes().to_vec()),
+    ]);
+    assert_eq!(nodemap.get_integer("PerSelector", &io).expect("Third"), 33);
+    nodemap.set_enum("Selector", "First", &io).expect("First");
+    assert_eq!(nodemap.get_integer("PerSelector", &io).expect("First"), 11);
+    nodemap.set_integer("PerSelector", 12, &io).expect("write");
+    assert_eq!(io.writes_to(0x404), vec![12u32.to_le_bytes().to_vec()]);
+}
+
+#[test]
+fn an_enumeration_can_index_a_table_of_values() {
+    let mut nodemap = nodemap(ENUM_INDEX_XML);
+    let io = MemIo::with(&[(0x100, 3u32.to_le_bytes().to_vec())]);
+    assert_eq!(nodemap.get_integer("Indexed", &io).expect("Third"), 30);
+    nodemap.set_enum("Selector", "First", &io).expect("First");
+    assert_eq!(nodemap.get_integer("Indexed", &io).expect("First"), 10);
+}
+
+/// Only a reference is relaxed: asking an enumeration for its integer
+/// through the public getter stays a type error.
+#[test]
+fn an_enumeration_is_still_not_an_integer_feature() {
+    let nodemap = nodemap(ENUM_INDEX_XML);
+    let io = MemIo::default();
+    assert!(nodemap.get_integer("Selector", &io).is_err());
+}
+
+// ── A feature over an enumeration ───────────────────────────────────────────
+
+/// The trigger block of The Imaging Source DMK 33GP2000e and 33GX174
+/// (`TIS_DMK_33GP2000e.xml`, `TIS_dmk_33GX174.xml`, both a single line): a
+/// `<Boolean>` over an `<Enumeration>`, twice, the second locked while the
+/// trigger is off.
+const BOOLEAN_OVER_ENUM_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="1">
+  <Boolean Name="VCDTriggerEnable" NameSpace="Custom"><pValue>TriggerMode</pValue></Boolean>
+  <Boolean Name="VCDTriggerPolarity" NameSpace="Custom"><pIsLocked>VCDTriggerSubElementLocked</pIsLocked><pValue>TriggerActivation</pValue></Boolean>
+  <IntSwissKnife Name="VCDTriggerSubElementLocked"><pVariable Name="T">TriggerMode</pVariable><Formula>(T = 0) ? 1 : 0</Formula></IntSwissKnife>
+  <Enumeration Name="TriggerMode">
+    <EnumEntry Name="Off"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="On"><Value>1</Value></EnumEntry>
+    <pValue>TriggerModeRegister</pValue>
+  </Enumeration>
+  <Enumeration Name="TriggerActivation">
+    <EnumEntry Name="RisingEdge"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="FallingEdge"><Value>0</Value></EnumEntry>
+    <pValue>TriggerPolarityRegister</pValue>
+  </Enumeration>
+  <IntReg Name="TriggerModeRegister"><Address>0xFF000030</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <IntReg Name="TriggerPolarityRegister"><Address>0xFF000050</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// The value behind `<pValue>` is the enumeration's current entry's: no
+/// `<OnValue>` is declared, so 1 is on and 0 is off.
+#[test]
+fn a_boolean_over_an_enumeration_reads_its_entrys_value() {
+    let nodemap = nodemap(BOOLEAN_OVER_ENUM_XML);
+    let io = MemIo::with(&[(0xFF00_0030, be32(1)), (0xFF00_0050, be32(0))]);
+    assert!(nodemap.get_bool("VCDTriggerEnable", &io).expect("On"));
+    assert!(
+        !nodemap
+            .get_bool("VCDTriggerPolarity", &io)
+            .expect("Falling")
+    );
+    let state = nodemap
+        .feature_state("VCDTriggerEnable", &io)
+        .expect("state");
+    assert_eq!(state.value, FeatureValue::Boolean(true));
+}
+
+/// Writing one selects the entry with that value, and the feature follows an
+/// entry written by name.
+#[test]
+fn a_boolean_over_an_enumeration_selects_the_entry_with_its_value() {
+    let mut nodemap = nodemap(BOOLEAN_OVER_ENUM_XML);
+    let io = MemIo::default();
+    assert!(matches!(
+        nodemap.set_bool("VCDTriggerPolarity", true, &io),
+        Err(GenApiError::Locked { .. })
+    ));
+    nodemap.set_bool("VCDTriggerEnable", true, &io).expect("on");
+    assert_eq!(io.writes_to(0xFF00_0030), vec![be32(1)]);
+    assert_eq!(nodemap.get_enum("TriggerMode", &io).expect("mode"), "On");
+    nodemap
+        .set_bool("VCDTriggerPolarity", true, &io)
+        .expect("rising");
+    assert_eq!(io.writes_to(0xFF00_0050), vec![be32(1)]);
+
+    nodemap.set_enum("TriggerMode", "Off", &io).expect("off");
+    assert!(!nodemap.get_bool("VCDTriggerEnable", &io).expect("off"));
+}
+
+/// The deprecated names of the Micro-Epsilon scanCONTROL
+/// (`MicroEpsilon_scanCONTROL_850050.xml:2924`, `:3067` and `:3082`), each an
+/// `<Enumeration>` over the current one (`:3`, `:542`, `:565`): one over a
+/// register, two over an entry the document fixes, read-only.
+const ENUM_OVER_ENUM_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="GevDeviceClass">
+    <EnumEntry Name="Transmitter"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Receiver"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="Transceiver"><Value>2</Value></EnumEntry>
+    <EnumEntry Name="Peripheral"><Value>3</Value></EnumEntry>
+    <pValue>DeviceType</pValue>
+  </Enumeration>
+  <Enumeration Name="DeviceType">
+    <EnumEntry Name="Transmitter"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Receiver"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="Transceiver"><Value>2</Value></EnumEntry>
+    <EnumEntry Name="Peripheral"><Value>3</Value></EnumEntry>
+    <pValue>DeviceTypeReg</pValue>
+  </Enumeration>
+  <MaskedIntReg Name="DeviceTypeReg"><Address>0x4</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>WriteThrough</Cachable><LSB>3</LSB><MSB>1</MSB><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <Enumeration Name="GevSCPDirection">
+    <EnumEntry Name="Transmitter"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Receiver"><Value>1</Value></EnumEntry>
+    <pValue>DeviceStreamChannelType</pValue>
+  </Enumeration>
+  <Enumeration Name="DeviceStreamChannelType">
+    <ImposedAccessMode>RO</ImposedAccessMode>
+    <EnumEntry Name="Transmitter"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Receiver"><Value>1</Value></EnumEntry>
+    <Value>0</Value>
+  </Enumeration>
+  <Enumeration Name="GevSCPSBigEndian">
+    <EnumEntry Name="Big"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Little"><Value>1</Value></EnumEntry>
+    <pValue>DeviceStreamChannelEndianness</pValue>
+  </Enumeration>
+  <Enumeration Name="DeviceStreamChannelEndianness">
+    <ImposedAccessMode>RO</ImposedAccessMode>
+    <EnumEntry Name="Big"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Little"><Value>1</Value></EnumEntry>
+    <Value>1</Value>
+  </Enumeration>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+#[test]
+fn an_enumeration_over_an_enumeration_reads_its_entry() {
+    let mut nodemap = nodemap(ENUM_OVER_ENUM_XML);
+    // Bits 1 to 3 of a big-endian register, counted from the top: 0b010.
+    let io = MemIo::with(&[(0x4, be32(0x2000_0000))]);
+    let read = |name: &str| nodemap.get_enum(name, &io).expect(name);
+    assert_eq!(read("GevDeviceClass"), "Transceiver");
+    assert_eq!(read("GevSCPDirection"), "Transmitter");
+    assert_eq!(read("GevSCPSBigEndian"), "Little");
+    // The enumeration behind is read-only, and keeps its entry.
+    assert!(matches!(
+        nodemap.set_enum("GevSCPSBigEndian", "Big", &io),
+        Err(GenApiError::Access { .. })
+    ));
+    assert_eq!(
+        nodemap.get_enum("GevSCPSBigEndian", &io).expect("still"),
+        "Little"
+    );
+}
+
+/// `aravis_genicam.xml:105` and `:436`: a `<Converter>` over an
+/// `<Enumeration>` with an entry that is not available. `<FormulaTo>` turns
+/// `v` into `4 + v`.
+const CONVERTER_OVER_ENUM_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Converter Name="ConverterEnumeration"><FormulaTo> 4 + FROM</FormulaTo><FormulaFrom> 4 + TO</FormulaFrom><pValue>Enumeration</pValue></Converter>
+  <Integer Name="IntegerEnumeration"><pValue>Enumeration</pValue></Integer>
+  <Enumeration Name="Enumeration">
+    <EnumEntry Name="Entry0"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="Entry1"><Value>1</Value></EnumEntry>
+    <EnumEntry Name="EntryNotAvailable"><pIsAvailable>NotAvailable</pIsAvailable><Value>2</Value></EnumEntry>
+    <pValue>EnumerationValue</pValue>
+  </Enumeration>
+  <Integer Name="NotAvailable"><Value>0</Value></Integer>
+  <Integer Name="EnumerationValue"><Value>0</Value></Integer>
+</RegisterDescription>"#;
+
+/// A number written over an enumeration must be an entry's, and one that can
+/// be selected now. `IntegerEnumeration` is ours; the document has no such
+/// node.
+#[test]
+fn a_number_written_over_an_enumeration_selects_an_available_entry() {
+    let mut nodemap = nodemap(CONVERTER_OVER_ENUM_XML);
+    let io = MemIo::default();
+    let entry = |nodemap: &NodeMap| nodemap.get_enum("Enumeration", &io).expect("entry");
+
+    nodemap
+        .set_float("ConverterEnumeration", -3.0, &io)
+        .expect("4 - 3 = 1");
+    assert_eq!(entry(&nodemap), "Entry1");
+    nodemap
+        .set_integer("IntegerEnumeration", 0, &io)
+        .expect("0");
+    assert_eq!(entry(&nodemap), "Entry0");
+
+    assert!(matches!(
+        nodemap.set_integer("IntegerEnumeration", 2, &io),
+        Err(GenApiError::EnumEntryUnavailable { .. })
+    ));
+    assert!(matches!(
+        nodemap.set_integer("IntegerEnumeration", 7, &io),
+        Err(GenApiError::EnumValueUnknown { value: 7, .. })
+    ));
+    assert_eq!(entry(&nodemap), "Entry0");
+}
+
+/// Malformed: enumerations that take their value from each other. No document
+/// does this; it must be an error, not a stack overflow.
+#[test]
+fn a_reference_cycle_through_an_enumeration_is_an_error() {
+    let mut nodemap = nodemap(
+        r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="A"><EnumEntry Name="On"><Value>1</Value></EnumEntry><pValue>B</pValue></Enumeration>
+  <Enumeration Name="B"><EnumEntry Name="On"><Value>1</Value></EnumEntry><pValue>A</pValue></Enumeration>
+  <Integer Name="I"><pValue>E</pValue></Integer>
+  <Enumeration Name="E"><EnumEntry Name="On"><Value>1</Value></EnumEntry><pValue>I</pValue></Enumeration>
+</RegisterDescription>"#,
+    );
+    let io = MemIo::default();
+    for name in ["A", "E"] {
+        let err = nodemap.get_enum(name, &io).expect_err(name);
+        assert!(err.to_string().contains("cyclic"), "{err}");
+        let err = nodemap.set_enum(name, "On", &io).expect_err(name);
+        assert!(err.to_string().contains("cyclic"), "{err}");
+    }
+    assert!(nodemap.get_integer("I", &io).is_err());
+}
+
+/// Malformed: an entry's value comes from a register the same enumeration
+/// indexes, so reading the enumeration needs its own value.
+#[test]
+fn an_entry_value_indexed_by_its_own_enumeration_is_an_error() {
+    let nodemap = nodemap(
+        r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="Mode"><EnumEntry Name="Only"><pValue>ModeValue</pValue></EnumEntry><pValue>ModeReg</pValue></Enumeration>
+  <IntReg Name="ModeReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>BigEndian</Endianess></IntReg>
+  <IntReg Name="ModeValue"><Address>0x200</Address><pIndex Offset="4">Mode</pIndex><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Endianess>BigEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    let err = nodemap
+        .get_enum("Mode", &MemIo::default())
+        .expect_err("needs its own value");
+    assert!(err.to_string().contains("cyclic"), "{err}");
+}
+
+// ── <pValueCopy> ────────────────────────────────────────────────────────────
+
+/// An `<Integer>` over `GainReg` that copies every write to two shadow
+/// registers (GA-51): a shape found in the descriptions of shipping cameras
+/// and frame grabbers.
+const VALUE_COPY_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Gain">
+    <pValue>GainReg</pValue>
+    <pValueCopy>ShadowA</pValueCopy>
+    <pValueCopy>ShadowB</pValueCopy>
+  </Integer>
+  <IntReg Name="GainReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="ShadowA"><Address>0x200</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="ShadowB"><Address>0x204</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>LittleEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// GenICam Standard v2.1.1 §2.8.5: "SetValue writes to the pValue and the
+/// pValueCopy sub-nodes in the order in which they are given."
+#[test]
+fn an_integer_write_reaches_its_value_and_every_copy_in_order() {
+    let mut nodemap = nodemap(VALUE_COPY_XML);
+    let io = MemIo::default();
+    nodemap.set_integer("Gain", 77, &io).expect("write");
+    assert_eq!(
+        io.writes(),
+        vec![
+            (0x100, 77u32.to_le_bytes().to_vec()),
+            (0x200, 77u32.to_le_bytes().to_vec()),
+            (0x204, 77u32.to_le_bytes().to_vec()),
+        ]
+    );
+    assert!(nodemap.ignored().is_empty(), "{:?}", nodemap.ignored());
+}
+
+/// A copy is written only after its node is: a refused write reaches nothing.
+#[test]
+fn a_refused_write_is_not_copied() {
+    let mut nodemap = nodemap(
+        r#"<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Gain"><pValue>GainReg</pValue><pValueCopy>Shadow</pValueCopy><Max>10</Max></Integer>
+  <IntReg Name="GainReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <IntReg Name="Shadow"><Address>0x200</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    let io = MemIo::default();
+    assert!(nodemap.set_integer("Gain", 11, &io).is_err());
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+}
+
+/// An enumeration copies its entry's integer value, a boolean its on or off
+/// value, a float its value.
+#[test]
+fn enumerations_booleans_and_floats_copy_their_writes() {
+    let mut nodemap = nodemap(
+        r#"<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="Mode"><EnumEntry Name="Off"><Value>0</Value></EnumEntry><EnumEntry Name="On"><Value>5</Value></EnumEntry><pValue>ModeReg</pValue><pValueCopy>ModeShadow</pValueCopy></Enumeration>
+  <Boolean Name="Flag"><pValue>FlagReg</pValue><OnValue>3</OnValue><OffValue>2</OffValue><pValueCopy>FlagShadow</pValueCopy></Boolean>
+  <Float Name="Level"><pValue>LevelReg</pValue><pValueCopy>LevelShadow</pValueCopy></Float>
+  <IntReg Name="ModeReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="ModeShadow"><Address>0x104</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="FlagReg"><Address>0x108</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="FlagShadow"><Address>0x10C</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <FloatReg Name="LevelReg"><Address>0x110</Address><Length>8</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="LevelShadow"><Address>0x118</Address><Length>8</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    let io = MemIo::default();
+    nodemap.set_enum("Mode", "On", &io).expect("enum");
+    nodemap.set_bool("Flag", false, &io).expect("bool");
+    nodemap.set_float("Level", 2.5, &io).expect("float");
+    assert_eq!(
+        io.writes(),
+        vec![
+            (0x100, 5u32.to_le_bytes().to_vec()),
+            (0x104, 5u32.to_le_bytes().to_vec()),
+            (0x108, 2u32.to_le_bytes().to_vec()),
+            (0x10C, 2u32.to_le_bytes().to_vec()),
+            (0x110, 2.5f64.to_le_bytes().to_vec()),
+            (0x118, 2.5f64.to_le_bytes().to_vec()),
+        ]
+    );
+}
+
+/// `ActionDeviceKey` as the TIS DMK 33GP2000e and 33GX174 declare it: the
+/// copy to the register stands before the `<pValue>`, a floating integer.
+const COPY_BEFORE_VALUE_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="ActionDeviceKey"><pValueCopy>ActionDeviceKeyRegister</pValueCopy><pValue>ActionDeviceKeyValue</pValue><Representation>HexNumber</Representation></Integer>
+  <Integer Name="ActionDeviceKeyValue"><Value>0</Value></Integer>
+  <IntReg Name="ActionDeviceKeyRegister"><Address>0x0000090C</Address><Length>4</Length><AccessMode>WO</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// The TIS key reaches its register and reads back. The register is written
+/// first, so a key the camera refuses is not kept as if it had taken it.
+#[test]
+fn a_copy_declared_before_the_value_is_written_before_it() {
+    let mut nodemap = nodemap(COPY_BEFORE_VALUE_XML);
+    let io = MemIo::default();
+    nodemap
+        .set_integer("ActionDeviceKey", 0x1234, &io)
+        .expect("write");
+    assert_eq!(io.writes(), vec![(0x90C, be32(0x1234))]);
+    assert_eq!(
+        nodemap.get_integer("ActionDeviceKey", &io).expect("read"),
+        0x1234
+    );
+
+    io.refused.set(Some(0x90C));
+    let err = nodemap
+        .set_integer("ActionDeviceKey", 0x5678, &io)
+        .expect_err("the copy is refused");
+    assert!(matches!(err, GenApiError::Io(_)), "{err}");
+    assert_eq!(
+        nodemap.get_integer("ActionDeviceKey", &io).expect("read"),
+        0x1234
+    );
+}
+
+/// The TIS order (copy, then `<pValue>`) with one more copy after it, over
+/// registers so that each write is seen: one feature of each kind.
+const COPIES_AROUND_VALUE_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Int"><pValueCopy>Before</pValueCopy><pValue>Own</pValue><pValueCopy>After</pValueCopy><Max>10</Max></Integer>
+  <Integer Name="ReadOnlyInt"><pValueCopy>Before</pValueCopy><pValue>Own</pValue><ImposedAccessMode>RO</ImposedAccessMode></Integer>
+  <Boolean Name="Bool"><pValueCopy>Before</pValueCopy><pValue>Own</pValue><pValueCopy>After</pValueCopy></Boolean>
+  <Enumeration Name="Enum"><EnumEntry Name="One"><Value>1</Value></EnumEntry><EnumEntry Name="Two"><pIsAvailable>Never</pIsAvailable><Value>2</Value></EnumEntry><pValueCopy>Before</pValueCopy><pValue>Own</pValue><pValueCopy>After</pValueCopy></Enumeration>
+  <Float Name="Float"><pValueCopy>Before</pValueCopy><pValue>OwnFloat</pValue><pValueCopy>After</pValueCopy><Max>10</Max></Float>
+  <Integer Name="Never"><Value>0</Value></Integer>
+  <IntReg Name="Before"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <IntReg Name="Own"><Address>0x200</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <FloatReg Name="OwnFloat"><Address>0x200</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></FloatReg>
+  <IntReg Name="After"><Address>0x300</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// §2.8.5: "in the order in which they are given", whatever the kind of the
+/// node that declares them.
+#[test]
+fn copies_are_written_around_the_value_in_document_order() {
+    let mut nodemap = nodemap(COPIES_AROUND_VALUE_XML);
+    let order = |own: Vec<u8>| vec![(0x100, be32(1)), (0x200, own), (0x300, be32(1))];
+
+    let io = MemIo::default();
+    nodemap.set_integer("Int", 1, &io).expect("integer");
+    assert_eq!(io.writes(), order(be32(1)));
+
+    let io = MemIo::default();
+    nodemap.set_bool("Bool", true, &io).expect("boolean");
+    assert_eq!(io.writes(), order(be32(1)));
+
+    let io = MemIo::default();
+    nodemap.set_enum("Enum", "One", &io).expect("enumeration");
+    assert_eq!(io.writes(), order(be32(1)));
+
+    let io = MemIo::default();
+    nodemap.set_float("Float", 1.0, &io).expect("float");
+    assert_eq!(io.writes(), order(1.0f32.to_be_bytes().to_vec()));
+}
+
+/// A write that fails is returned, and those after it are not made.
+#[test]
+fn a_failed_write_stops_those_after_it() {
+    for (refused, reached) in [
+        (0x100, vec![]),
+        (0x200, vec![0x100]),
+        (0x300, vec![0x100, 0x200]),
+    ] {
+        let mut nodemap = nodemap(COPIES_AROUND_VALUE_XML);
+        let io = MemIo::default();
+        io.refused.set(Some(refused));
+        let err = nodemap.set_integer("Int", 1, &io).expect_err("refused");
+        assert!(matches!(err, GenApiError::Io(_)), "{err}");
+        let written: Vec<u64> = io.writes().into_iter().map(|(addr, _)| addr).collect();
+        assert_eq!(written, reached, "refused {refused:#x}");
+    }
+}
+
+/// The node's own restrictions are checked before the first write, which may
+/// be a copy's.
+#[test]
+fn a_refused_value_reaches_no_copy_declared_before_the_value() {
+    let mut nodemap = nodemap(COPIES_AROUND_VALUE_XML);
+    let io = MemIo::default();
+    let refusals = [
+        nodemap.set_integer("Int", 11, &io),
+        nodemap.set_float("Float", 11.0, &io),
+        nodemap.set_enum("Enum", "Two", &io),
+        nodemap.set_integer("ReadOnlyInt", 1, &io),
+    ];
+    assert!(
+        matches!(
+            refusals,
+            [
+                Err(GenApiError::Range { .. }),
+                Err(GenApiError::Range { .. }),
+                Err(GenApiError::EnumEntryUnavailable { .. }),
+                Err(GenApiError::Access { .. }),
+            ]
+        ),
+        "{refusals:?}"
+    );
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+}
+
+/// One target of every kind a value can be written to. The corpus copies only
+/// an integer to an `<IntReg>` (TIS DMK 33GP2000e); the standard restricts
+/// neither side to one kind.
+const COPY_KINDS_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="IntToFloat"><Value>0</Value><pValueCopy>FloatTarget</pValueCopy></Integer>
+  <Integer Name="IntToBool"><Value>0</Value><pValueCopy>BoolTarget</pValueCopy></Integer>
+  <Integer Name="IntToEnum"><Value>0</Value><pValueCopy>EnumTarget</pValueCopy></Integer>
+  <Integer Name="IntToConverter"><Value>0</Value><pValueCopy>ConverterTarget</pValueCopy></Integer>
+  <Float Name="FloatToInt"><Value>0</Value><pValueCopy>IntTarget</pValueCopy></Float>
+  <Float Name="FloatToEnum"><Value>0</Value><pValueCopy>EnumTarget</pValueCopy></Float>
+  <Boolean Name="BoolToBool"><Value>2</Value><OnValue>3</OnValue><OffValue>2</OffValue><pValueCopy>BoolTarget</pValueCopy></Boolean>
+  <Boolean Name="BoolToFloat"><Value>2</Value><OnValue>3</OnValue><OffValue>2</OffValue><pValueCopy>FloatTarget</pValueCopy></Boolean>
+  <Enumeration Name="EnumToEnum"><EnumEntry Name="Fast"><Value>7</Value></EnumEntry><Value>7</Value><pValueCopy>EnumTarget</pValueCopy></Enumeration>
+  <FloatReg Name="FloatTarget"><Address>0x100</Address><Length>8</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></FloatReg>
+  <Boolean Name="BoolTarget"><pValue>BoolReg</pValue><OnValue>5</OnValue><OffValue>4</OffValue></Boolean>
+  <Enumeration Name="EnumTarget"><EnumEntry Name="Slow"><Value>1</Value></EnumEntry><EnumEntry Name="Quick"><Value>7</Value></EnumEntry><pValue>EnumReg</pValue></Enumeration>
+  <Converter Name="ConverterTarget"><FormulaTo>FROM * 2</FormulaTo><FormulaFrom>TO / 2</FormulaFrom><pValue>IntTarget</pValue></Converter>
+  <Converter Name="OverEnum"><FormulaTo>FROM + 1</FormulaTo><FormulaFrom>TO - 1</FormulaFrom><pValue>EnumTarget</pValue></Converter>
+  <IntConverter Name="OverConverter"><FormulaTo>FROM + 1</FormulaTo><FormulaFrom>TO - 1</FormulaFrom><pValue>ConverterTarget</pValue></IntConverter>
+  <IntReg Name="BoolReg"><Address>0x200</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <IntReg Name="EnumReg"><Address>0x300</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <IntReg Name="IntTarget"><Address>0x400</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// An integer reaches a float as that number.
+#[test]
+fn an_integer_is_copied_to_a_float() {
+    let mut nodemap = nodemap(COPY_KINDS_XML);
+    let io = MemIo::default();
+    nodemap.set_integer("IntToFloat", 7, &io).expect("write");
+    assert_eq!(io.writes(), vec![(0x100, 7.0f64.to_be_bytes().to_vec())]);
+}
+
+/// A float reaches an integer register rounded to the nearest integer, as
+/// `set_float` rounds one for an `<IntConverter>`.
+#[test]
+fn a_float_is_copied_to_an_integer_register() {
+    let mut nodemap = nodemap(COPY_KINDS_XML);
+    let io = MemIo::default();
+    nodemap.set_float("FloatToInt", 2.6, &io).expect("write");
+    assert_eq!(io.writes(), vec![(0x400, be32(3))]);
+}
+
+/// A number switches a boolean on unless it is zero; the target writes its
+/// own `<OnValue>` or `<OffValue>`.
+#[test]
+fn an_integer_is_copied_to_a_boolean() {
+    let mut nodemap = nodemap(COPY_KINDS_XML);
+    let io = MemIo::default();
+    nodemap.set_integer("IntToBool", 9, &io).expect("on");
+    nodemap.set_integer("IntToBool", 0, &io).expect("off");
+    assert_eq!(io.writes(), vec![(0x200, be32(5)), (0x200, be32(4))]);
+}
+
+/// A boolean reaches another as on or off, not as its raw value: this one's
+/// `<OffValue>` is not zero. A numeric target gets the raw value.
+#[test]
+fn a_boolean_is_copied_to_a_boolean_as_its_state() {
+    let mut nodemap = nodemap(COPY_KINDS_XML);
+    let io = MemIo::default();
+    nodemap.set_bool("BoolToBool", true, &io).expect("on");
+    nodemap.set_bool("BoolToBool", false, &io).expect("off");
+    nodemap.set_bool("BoolToFloat", false, &io).expect("raw");
+    assert_eq!(
+        io.writes(),
+        vec![
+            (0x200, be32(5)),
+            (0x200, be32(4)),
+            (0x100, 2.0f64.to_be_bytes().to_vec()),
+        ]
+    );
+}
+
+/// A number reaches an enumeration as the entry with that value, whatever
+/// that entry's name; a number no entry has is refused.
+#[test]
+fn a_number_is_copied_to_an_enumeration() {
+    let mut nodemap = nodemap(COPY_KINDS_XML);
+    let io = MemIo::default();
+    nodemap.set_integer("IntToEnum", 1, &io).expect("integer");
+    nodemap.set_float("FloatToEnum", 7.0, &io).expect("float");
+    nodemap.set_enum("EnumToEnum", "Fast", &io).expect("entry");
+    assert_eq!(
+        io.writes(),
+        vec![(0x300, be32(1)), (0x300, be32(7)), (0x300, be32(7))]
+    );
+    let err = nodemap
+        .set_integer("IntToEnum", 3, &io)
+        .expect_err("no entry 3");
+    assert!(
+        matches!(&err, GenApiError::EnumValueUnknown { node, value: 3 } if node == "EnumTarget"),
+        "{err}"
+    );
+}
+
+/// A `<Converter>` target maps the value through its own formula. A converter
+/// writes to its `<pValue>` by the same rules: over an `<Enumeration>` it
+/// selects the entry its formula gives, over another converter it chains.
+#[test]
+fn converters_take_and_give_a_number() {
+    let mut nodemap = nodemap(COPY_KINDS_XML);
+    let io = MemIo::default();
+    nodemap.set_integer("IntToConverter", 3, &io).expect("copy");
+    nodemap.set_float("OverEnum", 6.0, &io).expect("entry");
+    nodemap.set_integer("OverConverter", 3, &io).expect("chain");
+    assert_eq!(
+        io.writes(),
+        vec![(0x400, be32(6)), (0x300, be32(7)), (0x400, be32(8))]
+    );
+}
+
+/// Copies that lead back to a node being written. No corpus document has
+/// one; a write must return an error rather than recurse without end.
+const COPY_CYCLES_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="A"><Value>0</Value><pValueCopy>B</pValueCopy></Integer>
+  <Integer Name="B"><Value>0</Value><pValueCopy>A</pValueCopy></Integer>
+  <Integer Name="Self"><Value>0</Value><pValueCopy>Self</pValueCopy></Integer>
+  <Float Name="One"><Value>0</Value><pValueCopy>Two</pValueCopy></Float>
+  <Integer Name="Two"><Value>0</Value><pValueCopy>Three</pValueCopy></Integer>
+  <Boolean Name="Three"><Value>0</Value><pValueCopy>One</pValueCopy></Boolean>
+  <Integer Name="Source"><Value>0</Value><pValueCopy>Front</pValueCopy></Integer>
+  <Integer Name="Front"><pValue>Source</pValue></Integer>
+  <Integer Name="Scaled"><Value>0</Value><pValueCopy>Scale</pValueCopy></Integer>
+  <IntConverter Name="Scale"><FormulaTo>FROM</FormulaTo><FormulaFrom>TO</FormulaFrom><pValue>Scaled</pValue></IntConverter>
+  <Integer Name="Fork"><Value>0</Value><pValueCopy>Left</pValueCopy><pValueCopy>Right</pValueCopy></Integer>
+  <Integer Name="Left"><pValue>Shared</pValue></Integer>
+  <Integer Name="Right"><pValue>Shared</pValue></Integer>
+  <IntReg Name="Shared"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+fn assert_cycle(result: Result<(), GenApiError>, through: &str) {
+    match result {
+        Err(GenApiError::ExprEval {
+            source: EvalError::Cycle(node),
+            ..
+        }) => assert_eq!(node, through),
+        other => panic!("{through}: expected a cycle, got {other:?}"),
+    }
+}
+
+/// Two nodes that copy to each other, and one that copies to itself.
+#[test]
+fn mutual_copies_are_an_error() {
+    let mut nodemap = nodemap(COPY_CYCLES_XML);
+    let io = MemIo::default();
+    assert_cycle(nodemap.set_integer("A", 1, &io), "A");
+    assert_cycle(nodemap.set_integer("B", 1, &io), "B");
+    assert_cycle(nodemap.set_integer("Self", 1, &io), "Self");
+}
+
+/// A cycle of three nodes of three kinds.
+#[test]
+fn a_longer_copy_cycle_is_an_error() {
+    let mut nodemap = nodemap(COPY_CYCLES_XML);
+    let io = MemIo::default();
+    assert_cycle(nodemap.set_float("One", 1.0, &io), "One");
+}
+
+/// The way back is a `<pValue>`: an `<Integer>`'s, or an `<IntConverter>`'s.
+#[test]
+fn a_copy_cycle_through_p_value_is_an_error() {
+    let mut nodemap = nodemap(COPY_CYCLES_XML);
+    let io = MemIo::default();
+    assert_cycle(nodemap.set_integer("Source", 1, &io), "Source");
+    assert_cycle(nodemap.set_integer("Front", 1, &io), "Front");
+    assert_cycle(nodemap.set_integer("Scaled", 1, &io), "Scaled");
+}
+
+/// Two copies that end at one register are no cycle: it is written twice.
+#[test]
+fn copies_that_meet_are_not_a_cycle() {
+    let mut nodemap = nodemap(COPY_CYCLES_XML);
+    let io = MemIo::default();
+    nodemap.set_integer("Fork", 1, &io).expect("write");
+    assert_eq!(io.writes(), vec![(0x100, be32(1)), (0x100, be32(1))]);
+}
+
+/// A write reaches the copies, so what depends on them may change too: the
+/// limit here is read from the register the copy of a copy writes.
+#[test]
+fn invalidated_by_follows_the_copies() {
+    let nodemap = nodemap(
+        r#"<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Source"><pValueCopy>Copy</pValueCopy><pValue>SourceValue</pValue></Integer>
+  <Integer Name="SourceValue"><Value>0</Value></Integer>
+  <Integer Name="Copy"><pValue>CopyReg</pValue></Integer>
+  <IntReg Name="CopyReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <Integer Name="Dependent"><Value>0</Value><pMax>CopyReg</pMax></Integer>
+  <Integer Name="Unrelated"><Value>0</Value></Integer>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    assert_eq!(
+        nodemap.invalidated_by("Source"),
+        ["Copy", "CopyReg", "Dependent", "SourceValue"]
+    );
+    assert_eq!(
+        nodemap.invalidated_by("Copy"),
+        ["CopyReg", "Dependent"],
+        "a write of the copy does not reach its source"
+    );
 }

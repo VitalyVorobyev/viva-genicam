@@ -5,7 +5,7 @@ mod refresh;
 
 pub use ports::ChunkData;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, hash_map::Entry as HashMapEntry};
 
 use tracing::{debug, trace, warn};
@@ -58,6 +58,9 @@ pub struct NodeMap {
     /// `<Cachable>` and `<PollingTime>` resolved per node, the clock polling
     /// is measured against, and what changed when (ADR-0029).
     refresh: refresh::Refresh,
+    /// The integer references being read now, outermost first; see
+    /// [`NodeMap::get_referenced_integer`].
+    following: RefCell<Vec<String>>,
 }
 
 fn register_addressing_dependency(
@@ -199,6 +202,16 @@ fn value_provider(node: &Node) -> Option<&str> {
 /// event port is bounded by the data attached to it instead.
 pub(crate) const MAX_DEVICE_LENGTH: u32 = 16 * 1024 * 1024;
 
+/// What a node is written, as its `<pValueCopy>` targets get it.
+#[derive(Debug, Clone, Copy)]
+enum Written {
+    /// An integer, a float, or an enumeration entry's value.
+    Number(SkValue),
+    /// A boolean, with its `<OnValue>` or `<OffValue>`. Another boolean takes
+    /// the state: an `<OffValue>` need not be zero.
+    Flag { on: bool, raw: i64 },
+}
+
 /// A restriction parameter of a numeric node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Limit {
@@ -320,14 +333,15 @@ impl NodeMap {
     /// The nodes whose value or state may change when `name` is written.
     ///
     /// A write reaches the register at the end of `name`'s `<pValue>` chain
-    /// (through any entry an indexed value can select), and from there it can
-    /// move anything that depends on a node along that chain — directly or
-    /// through other nodes: a converter reading the same register, a node
-    /// whose `<pMin>`/`<pMax>`, address, `pIsAvailable` or `pIsLocked` refers
-    /// to it, a node the selector `name` selects, a node naming it as a
-    /// `<pInvalidator>`. All of them are returned, sorted, without `name`
-    /// itself; a viewer re-reads the ones it shows, so that writing
-    /// `BalanceRatioSelector` refreshes `BalanceRatio` (backlog ST-30).
+    /// (through any entry an indexed value can select) and of each
+    /// `<pValueCopy>` target's, and from there it can move anything that
+    /// depends on a node along those chains — directly or through other nodes:
+    /// a converter reading the same register, a node whose `<pMin>`/`<pMax>`,
+    /// address, `pIsAvailable` or `pIsLocked` refers to it, a node the
+    /// selector `name` selects, a node naming it as a `<pInvalidator>`. All of
+    /// them are returned, sorted, without `name` itself; a viewer re-reads the
+    /// ones it shows, so that writing `BalanceRatioSelector` refreshes
+    /// `BalanceRatio` (backlog ST-30).
     ///
     /// Empty for an unknown name.
     pub fn invalidated_by(&self, name: &str) -> Vec<String> {
@@ -335,7 +349,7 @@ impl NodeMap {
             return Vec::new();
         }
         let mut seen: HashSet<&str> = HashSet::new();
-        let mut pending: Vec<&str> = self.value_reach(name);
+        let mut pending: Vec<&str> = self.write_reach(name);
         while let Some(current) = pending.pop() {
             if !seen.insert(current) {
                 continue;
@@ -430,6 +444,23 @@ impl NodeMap {
     /// once: the nodes whose caches can hold `start`'s value.
     /// [`NodeMap::value_chain`] is the `<pValue>` part.
     pub(crate) fn value_reach<'a>(&'a self, start: &'a str) -> Vec<&'a str> {
+        self.reach(start, |_| &[])
+    }
+
+    /// Every node a write of `start` may pass through: its
+    /// [`NodeMap::value_reach`], and that of each `<pValueCopy>` target met
+    /// on the way.
+    fn write_reach<'a>(&'a self, start: &'a str) -> Vec<&'a str> {
+        self.reach(start, |node| &node.meta().value_copies)
+    }
+
+    /// `start` followed by its [`value_providers`] and the nodes `also` adds
+    /// to them, theirs, and so on, each once.
+    fn reach<'a>(
+        &'a self,
+        start: &'a str,
+        also: impl Fn(&'a Node) -> &'a [String],
+    ) -> Vec<&'a str> {
         let mut reach = vec![start];
         let mut next = 0;
         while let Some(&current) = reach.get(next) {
@@ -437,9 +468,10 @@ impl NodeMap {
             let Some(node) = self.nodes.get(current) else {
                 continue;
             };
-            for provider in value_providers(node) {
-                if !reach.contains(&provider) {
-                    reach.push(provider);
+            let also = also(node).iter().map(String::as_str);
+            for next in value_providers(node).into_iter().chain(also) {
+                if !reach.contains(&next) {
+                    reach.push(next);
                 }
             }
         }
@@ -522,6 +554,7 @@ impl NodeMap {
             ports,
             attached: ports::Attached::default(),
             refresh: refresh::Refresh::default(),
+            following: RefCell::default(),
         };
         map.command_targets = map.find_command_targets();
         map.link_selected_values();
@@ -632,11 +665,11 @@ impl NodeMap {
         // Delegate to pValue node if present.
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.get_integer(&pv, io);
+            return self.get_referenced_integer(&pv, io);
         }
         if let Some(indexed) = &node.indexed {
             return match self.indexed_value(name, indexed, io)? {
-                (_, IndexedSrc::FromNode(target)) => self.get_integer(target, io),
+                (_, IndexedSrc::FromNode(target)) => self.get_referenced_integer(target, io),
                 (slot, IndexedSrc::Literal(start)) => Ok(indexed
                     .written
                     .borrow()
@@ -679,15 +712,171 @@ impl NodeMap {
         Ok(value)
     }
 
+    /// Read the integer a node references: an `<Integer>`, or an
+    /// `<Enumeration>`, whose integer value is its current entry's.
+    ///
+    /// An enumeration is an integer node in GenApi, as it already is in a
+    /// formula: wherever an element names a node for an integer (`<pIndex>`,
+    /// `<pAddress>`, `<pLength>`, `<pValue>`, an entry's `<pValue>`), one
+    /// serves. A selector declared as an enumeration indexes registers this
+    /// way. [`NodeMap::get_integer`] on the enumeration itself stays a type
+    /// error.
+    fn get_referenced_integer(&self, name: &str, io: &dyn RegisterIo) -> Result<i64, GenApiError> {
+        {
+            // One met again on the way needs its own value: malformed XML,
+            // refused here instead of recursing without end. A write is
+            // guarded by `write_in_order`.
+            let mut following = self.following.borrow_mut();
+            if following.iter().any(|reference| reference == name) {
+                return Err(GenApiError::eval(
+                    name,
+                    SkEvalError::Cycle(name.to_string()),
+                ));
+            }
+            following.push(name.to_string());
+        }
+        let value = match self.nodes.get(name) {
+            Some(Node::Enum(_)) => self.get_enum_numeric(name, io),
+            _ => self.get_integer(name, io),
+        };
+        self.following.borrow_mut().pop();
+        value
+    }
+
+    /// Write the integer a node references: an integer node, or for an
+    /// `<Enumeration>` the selection of the entry with that value, under the
+    /// rules of [`NodeMap::set_enum`]. A value no entry has is refused.
+    fn write_referenced_integer(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        match self.nodes.get(name) {
+            Some(Node::Enum(node)) => {
+                let entry = self.lookup_enum_entry(node, value, io)?;
+                self.write_enum(name, &entry, io, stack)
+            }
+            _ => self.write_integer(name, value, io, stack),
+        }
+    }
+
     /// Write an integer feature and update dependent caches.
+    ///
+    /// GenICam Standard v2.1.1 §2.8.5: "SetValue writes to the pValue and the
+    /// pValueCopy sub-nodes in the order in which they are given". The node's
+    /// own access, availability, lock and range are checked before the first
+    /// of these writes. A write that fails ends the sequence and its error is
+    /// returned; those before it have reached the device.
+    ///
+    /// A copy takes the value as the kind of node it is: a float of that
+    /// value, a boolean that is on unless it is zero, the `<Enumeration>`
+    /// entry with that value. Copies that lead back to a node being written
+    /// are refused with [`GenApiError::ExprEval`] when the write gets there.
     pub fn set_integer(
         &mut self,
         name: &str,
         value: i64,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
+        self.write_integer(name, value, io, &mut HashSet::new())
+    }
+
+    /// Write `name` and its `<pValueCopy>` targets in the order the document
+    /// gives them, `own` being the write of the node itself: to its
+    /// `<pValue>`, its register, or the value it holds.
+    ///
+    /// Every write of a node that can lead to another passes here, after the
+    /// node's own checks. `stack` holds the nodes the write is passing
+    /// through; meeting one of them again is a cycle. It is not unwound on an
+    /// error, which ends the whole write.
+    fn write_in_order(
+        &mut self,
+        name: &str,
+        written: Written,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+        own: impl FnOnce(&mut Self, &mut HashSet<String>) -> Result<(), GenApiError>,
+    ) -> Result<(), GenApiError> {
+        if !stack.insert(name.to_string()) {
+            return Err(GenApiError::eval(
+                name,
+                SkEvalError::Cycle(name.to_string()),
+            ));
+        }
+        let (copies, before) = self
+            .nodes
+            .get(name)
+            .map(|node| {
+                let meta = node.meta();
+                (meta.value_copies.clone(), meta.copies_before_value)
+            })
+            .unwrap_or_default();
+        let (before, after) = copies.split_at(before.min(copies.len()));
+        for target in before {
+            self.write_copy(name, target, written, io, stack)?;
+        }
+        own(self, stack)?;
+        for target in after {
+            self.write_copy(name, target, written, io, stack)?;
+        }
+        stack.remove(name);
+        Ok(())
+    }
+
+    /// Write what `name` is written to its `<pValueCopy>` `target`.
+    fn write_copy(
+        &mut self,
+        name: &str,
+        target: &str,
+        written: Written,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        debug!(node = %name, %target, ?written, "write pValueCopy");
+        match (written, self.nodes.get(target)) {
+            (Written::Flag { on, .. }, Some(Node::Boolean(_))) => {
+                self.write_bool(target, on, io, stack)
+            }
+            (Written::Flag { raw, .. }, _) => {
+                self.write_number(target, SkValue::Int(raw), io, stack)
+            }
+            (Written::Number(value), _) => self.write_number(target, value, io, stack),
+        }
+    }
+
+    /// Write a number to `target` as the kind of node it is: what a converter
+    /// writes to its `<pValue>`, and a node to its copies.
+    ///
+    /// An integer target takes a float rounded, a boolean is on unless the
+    /// number is zero, and an enumeration takes the entry with that value.
+    fn write_number(
+        &mut self,
+        target: &str,
+        value: SkValue,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        match self.nodes.get(target) {
+            Some(Node::Float(_) | Node::Converter(_)) => {
+                self.write_float(target, value.as_f64(), io, stack)
+            }
+            Some(Node::Boolean(_)) => self.write_bool(target, value.is_truthy(), io, stack),
+            Some(_) => self.write_referenced_integer(target, sk_to_i64(target, value)?, io, stack),
+            None => Err(GenApiError::NodeNotFound(target.to_string())),
+        }
+    }
+
+    fn write_integer(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         if let Some(Node::IntConverter(_)) = self.nodes.get(name) {
-            return self.set_int_converter(name, value, io);
+            return self.write_int_converter(name, value, io, stack);
         }
         let node = self.get_integer_node(name)?;
         self.ensure_writable_now(name, &node.access, io)?;
@@ -695,6 +884,20 @@ impl NodeMap {
         // bind the write even when the register behind it declares none
         // (backlog GA-37).
         self.ensure_integer_in_range(name, value, io)?;
+        let written = Written::Number(SkValue::Int(value));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.store_integer(name, value, io, stack)
+        })
+    }
+
+    /// Write an integer node itself, its checks passed and its copies apart.
+    fn store_integer(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         let node = self.get_integer_node(name)?;
         // GenICam Standard v2.1.1 §2.8.5: an integer with a `<Value>` is "a
         // 'floating' variable that can be set by the user to any value
@@ -708,13 +911,13 @@ impl NodeMap {
         }
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.set_integer(&pv, value, io);
+            return self.write_referenced_integer(&pv, value, io, stack);
         }
         if let Some(indexed) = &node.indexed {
             match self.indexed_value(name, indexed, io)? {
                 (_, IndexedSrc::FromNode(target)) => {
                     let target = target.clone();
-                    return self.set_integer(&target, value, io);
+                    return self.write_referenced_integer(&target, value, io, stack);
                 }
                 (slot, IndexedSrc::Literal(_)) => {
                     debug!(node = %name, ?slot, value, "write indexed constant");
@@ -838,16 +1041,29 @@ impl NodeMap {
     }
 
     /// Write a floating point feature using the scale/offset conversion.
+    ///
+    /// Its `<pValueCopy>` targets are written as [`NodeMap::set_integer`]
+    /// says, an integer one with the value rounded to the nearest integer.
     pub fn set_float(
         &mut self,
         name: &str,
         value: f64,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
+        self.write_float(name, value, io, &mut HashSet::new())
+    }
+
+    fn write_float(
+        &mut self,
+        name: &str,
+        value: f64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         match self.nodes.get(name) {
-            Some(Node::Converter(_)) => return self.set_converter(name, value, io),
+            Some(Node::Converter(_)) => return self.write_converter(name, value, io, stack),
             Some(Node::IntConverter(_)) => {
-                return self.set_int_converter(name, round_to_i64(name, value)?, io);
+                return self.write_int_converter(name, round_to_i64(name, value)?, io, stack);
             }
             _ => {}
         }
@@ -857,6 +1073,20 @@ impl NodeMap {
         // float's increment "is not verified on writing" (GenICam Standard
         // v2.1.1 §2.8.9).
         self.ensure_float_in_range(name, value, io)?;
+        let written = Written::Number(SkValue::Float(value));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.store_float(name, value, io, stack)
+        })
+    }
+
+    /// Write a float node itself, its checks passed and its copies apart.
+    fn store_float(
+        &mut self,
+        name: &str,
+        value: f64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         let node = self.get_float_node(name)?;
         // A floating float has no register: the value lives here, as a
         // floating integer's does (§2.8.9 gives a `<Float>` the `<Value>` of
@@ -869,13 +1099,13 @@ impl NodeMap {
         }
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            return self.set_float(&pv, value, io);
+            return self.write_float(&pv, value, io, stack);
         }
         if let Some(indexed) = &node.indexed {
             match self.indexed_value(name, indexed, io)? {
                 (_, IndexedSrc::FromNode(target)) => {
                     let target = target.clone();
-                    return self.set_float(&target, value, io);
+                    return self.write_float(&target, value, io, stack);
                 }
                 (slot, IndexedSrc::Literal(_)) => {
                     debug!(node = %name, ?slot, value, "write indexed constant");
@@ -940,7 +1170,7 @@ impl NodeMap {
             {
                 return Ok(value);
             }
-            let raw_value = self.get_integer(&pv, io)?;
+            let raw_value = self.get_referenced_integer(&pv, io)?;
             let entry = self.lookup_enum_entry(node, raw_value, io)?;
             self.note_entry(name, entry_is_self_clearing(node, &entry));
             if self.may_cache(name) {
@@ -989,11 +1219,24 @@ impl NodeMap {
     /// GenApi refuses it. The mvBlueFOX3-2004G accepted a write of
     /// `TestPattern=GreyHorizontalRamp`, which it does not implement, read it
     /// back, and streamed zeros.
+    ///
+    /// The entry's value is what its `<pValueCopy>` targets are written, as
+    /// [`NodeMap::set_integer`] says.
     pub fn set_enum(
         &mut self,
         name: &str,
         entry: &str,
         io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        self.write_enum(name, entry, io, &mut HashSet::new())
+    }
+
+    fn write_enum(
+        &mut self,
+        name: &str,
+        entry: &str,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
     ) -> Result<(), GenApiError> {
         let node = self.get_enum_node(name)?;
         self.ensure_writable_now(name, &node.access, io)?;
@@ -1013,9 +1256,27 @@ impl NodeMap {
         }
         let raw = self.resolve_enum_entry_value(node, entry_decl, io)?;
         let self_clearing = entry_decl.is_self_clearing;
+        let written = Written::Number(SkValue::Int(raw));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.store_enum(name, entry, raw, self_clearing, io, stack)
+        })
+    }
+
+    /// Write an enumeration itself, its checks passed and its copies apart:
+    /// `raw` is `entry`'s value.
+    fn store_enum(
+        &mut self,
+        name: &str,
+        entry: &str,
+        raw: i64,
+        self_clearing: bool,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        let node = self.get_enum_node(name)?;
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            self.set_integer(&pv, raw, io)?;
+            self.write_referenced_integer(&pv, raw, io, stack)?;
             // Re-borrow node after mutable self call.
             let node = self.get_enum_node(name)?;
             node.invalidate();
@@ -1091,30 +1352,37 @@ impl NodeMap {
     /// is implemented by the device.
     ///
     /// Absent `pIsImplemented` defaults to `true` (matching the GenICam spec:
-    /// an undeclared predicate means "always implemented"). Evaluation errors
-    /// propagate to the caller so bad XML is visible rather than silently
-    /// reported as implemented.
+    /// an undeclared predicate means "always implemented"). A feature that
+    /// takes its value through `<pValue>` is implemented only if every node
+    /// along that chain is. Evaluation errors propagate to the caller so bad
+    /// XML is visible rather than silently reported as implemented.
     pub fn is_implemented(&self, name: &str, io: &dyn RegisterIo) -> Result<bool, GenApiError> {
-        let prefs = self.predicate_refs(name)?;
-        match &prefs.p_is_implemented {
-            None => Ok(true),
-            Some(provider) => self.eval_predicate_ref(name, provider, io),
+        self.predicate_refs(name)?;
+        for link in self.value_chain(name) {
+            let Some(node) = self.nodes.get(link) else {
+                continue;
+            };
+            if let Some(provider) = &node.predicates().p_is_implemented
+                && !self.eval_predicate_ref(link, provider, io)?
+            {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     /// Evaluate `pIsAvailable` for `name`.
     ///
     /// Returns `false` when the feature is not implemented or when
-    /// `pIsAvailable` evaluates to zero.
+    /// `pIsAvailable` evaluates to zero, on the feature or on any node it
+    /// takes its value from through `<pValue>`: a feature over a register
+    /// the device reports unavailable is unavailable, as in GenApi, where a
+    /// node's access combines with that of the node it delegates to.
     pub fn is_available(&self, name: &str, io: &dyn RegisterIo) -> Result<bool, GenApiError> {
         if !self.is_implemented(name, io)? {
             return Ok(false);
         }
-        let prefs = self.predicate_refs(name)?;
-        match &prefs.p_is_available {
-            Some(provider) => self.eval_predicate_ref(name, provider, io),
-            None => Ok(true),
-        }
+        self.own_availability(name, io)
     }
 
     /// Refuse a write the device's current state does not permit.
@@ -1340,7 +1608,7 @@ impl NodeMap {
         io: &dyn RegisterIo,
     ) -> Result<(Option<i64>, &'a IndexedSrc<T>), GenApiError> {
         let table = &indexed.table;
-        let index = self.get_integer(&table.index, io)?;
+        let index = self.get_referenced_integer(&table.index, io)?;
         if let Some(entry) = table.entries.iter().find(|entry| entry.index == index) {
             trace!(node = %name, index, "indexed value: entry");
             return Ok((Some(index), &entry.value));
@@ -1384,17 +1652,26 @@ impl NodeMap {
         Ok(unique_in_order(out))
     }
 
-    /// `name`'s own `<pIsAvailable>`, without its `<pIsImplemented>`: `true`
-    /// when it declares none.
+    /// `name`'s `<pIsAvailable>`, and that of each node it takes its value
+    /// from through `<pValue>`, without any `<pIsImplemented>`: `true` when
+    /// none declares one.
     pub(crate) fn own_availability(
         &self,
         name: &str,
         io: &dyn RegisterIo,
     ) -> Result<bool, GenApiError> {
-        match &self.predicate_refs(name)?.p_is_available {
-            Some(provider) => self.eval_predicate_ref(name, provider, io),
-            None => Ok(true),
+        self.predicate_refs(name)?;
+        for link in self.value_chain(name) {
+            let Some(node) = self.nodes.get(link) else {
+                continue;
+            };
+            if let Some(provider) = &node.predicates().p_is_available
+                && !self.eval_predicate_ref(link, provider, io)?
+            {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     /// The provider of `name`'s `<pIsLocked>`, when it reports the feature
@@ -1453,7 +1730,7 @@ impl NodeMap {
         self.ensure_readable_now(&node.access, name)?;
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            let raw = self.get_integer(&pv, io)?;
+            let raw = self.get_referenced_integer(&pv, io)?;
             let on = node.on_value.unwrap_or(1);
             return Ok(raw == on);
         }
@@ -1493,29 +1770,57 @@ impl NodeMap {
     }
 
     /// Write a boolean feature.
+    ///
+    /// Its `<pValueCopy>` targets are written as [`NodeMap::set_integer`]
+    /// says: a boolean one is switched on or off, any other gets the
+    /// `<OnValue>` or `<OffValue>`.
     pub fn set_bool(
         &mut self,
         name: &str,
         value: bool,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
+        self.write_bool(name, value, io, &mut HashSet::new())
+    }
+
+    fn write_bool(
+        &mut self,
+        name: &str,
+        value: bool,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         let node = self.get_bool_node(name)?;
         self.ensure_writable_now(name, &node.access, io)?;
+        let raw = if value {
+            node.on_value.unwrap_or(1)
+        } else {
+            node.off_value.unwrap_or(0)
+        };
+        let written = Written::Flag { on: value, raw };
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.store_bool(name, value, raw, io, stack)
+        })
+    }
+
+    /// Write a boolean itself, its checks passed and its copies apart: `raw`
+    /// is its `<OnValue>` or `<OffValue>`.
+    fn store_bool(
+        &mut self,
+        name: &str,
+        value: bool,
+        raw: i64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
+        let node = self.get_bool_node(name)?;
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            let on = node.on_value.unwrap_or(1);
-            let off = node.off_value.unwrap_or(0);
-            let raw = if value { on } else { off };
-            return self.set_integer(&pv, raw, io);
+            return self.write_referenced_integer(&pv, raw, io, stack);
         }
         // A floating boolean has no register: the value lives here, as a
         // floating integer's does (GenICam Standard v2.1.1 §2.8.5).
         if node.addressing.is_none() && node.value.is_some() {
-            let raw = if value {
-                node.on_value.unwrap_or(1)
-            } else {
-                node.off_value.unwrap_or(0)
-            };
             debug!(node = %name, raw, value, "write floating boolean");
             node.floating.replace(Some(raw));
             self.invalidate_dependents(name);
@@ -1567,7 +1872,7 @@ impl NodeMap {
             let polls = self.imposed_access(name) != Some(AccessMode::WO)
                 && !self.write_only_now(&pv, io)?;
             debug!(node = %name, value, "execute command via pValue");
-            self.set_integer(&pv, value, io)?;
+            self.write_referenced_integer(&pv, value, io, &mut HashSet::new())?;
             self.note_command(name, polls);
             self.invalidate_dependents(name);
             return Ok(());
@@ -1628,7 +1933,7 @@ impl NodeMap {
                 node.invalidate_cache();
             }
         }
-        let current = self.get_integer(target, io)?;
+        let current = self.get_referenced_integer(target, io)?;
         let done = current != expected;
         trace!(node = %name, current, expected, done, "command IsDone");
         if done {
@@ -1717,24 +2022,17 @@ impl NodeMap {
         raw_value: i64,
         io: &dyn RegisterIo,
     ) -> Result<String, GenApiError> {
-        {
-            let mut cache = node.mapping_cache.borrow_mut();
-            if cache.is_none() {
-                *cache = Some(self.build_enum_mapping(node, io)?);
-            }
-            if let Some(mapping) = cache.as_ref()
-                && let Some(entry) = mapping.by_value.get(&raw_value)
-            {
-                return Ok(entry.clone());
-            }
-            *cache = Some(self.build_enum_mapping(node, io)?);
-            if let Some(mapping) = cache.as_ref()
-                && let Some(entry) = mapping.by_value.get(&raw_value)
-            {
-                return Ok(entry.clone());
-            }
+        let entry_of = |mapping: &EnumMapping| mapping.by_value.get(&raw_value).cloned();
+        let cached = node.mapping_cache.borrow().as_ref().and_then(entry_of);
+        if let Some(entry) = cached {
+            return Ok(entry);
         }
-        Err(GenApiError::EnumValueUnknown {
+        // Not borrowed while it is built: an entry's `<pValue>` can lead back
+        // to this enumeration.
+        let mapping = self.build_enum_mapping(node, io)?;
+        let entry = entry_of(&mapping);
+        node.mapping_cache.replace(Some(mapping));
+        entry.ok_or_else(|| GenApiError::EnumValueUnknown {
             node: node.name.clone(),
             value: raw_value,
         })
@@ -1786,7 +2084,7 @@ impl NodeMap {
         match &entry.value {
             EnumValueSrc::Literal(value) => Ok(*value),
             EnumValueSrc::FromNode(provider) => {
-                let value = self.get_integer(provider, io)?;
+                let value = self.get_referenced_integer(provider, io)?;
                 trace!(
                     enum_node = %node.name,
                     entry = %entry.name,
@@ -1881,7 +2179,7 @@ impl NodeMap {
         provider: &str,
         io: &dyn RegisterIo,
     ) -> Result<u32, GenApiError> {
-        let len = self.get_integer(provider, io)?;
+        let len = self.get_referenced_integer(provider, io)?;
         u32::try_from(len).map_err(|_| GenApiError::BadLength {
             name: node.to_string(),
             length_node: provider.to_string(),
@@ -1942,16 +2240,16 @@ impl NodeMap {
             // offset from the chunk's end, read back as `i64` by `locate`.
             AddressTerm::Fixed(offset) => Ok(*offset as u64),
             AddressTerm::Node(provider) => {
-                let value = self.get_integer(provider, io)?;
+                let value = self.get_referenced_integer(provider, io)?;
                 u64::try_from(value).map_err(|_| bad(value))
             }
             AddressTerm::Index { node, offset } => {
-                let index = self.get_integer(node, io)?;
+                let index = self.get_referenced_integer(node, io)?;
                 let index = u64::try_from(index).map_err(|_| bad(index))?;
                 let stride = match offset {
                     IndexOffset::Fixed(stride) => *stride,
                     IndexOffset::Node(provider) => {
-                        let value = self.get_integer(provider, io)?;
+                        let value = self.get_referenced_integer(provider, io)?;
                         u64::try_from(value).map_err(|_| bad(value))?
                     }
                     // A bare `<pIndex>` strides by the register length.
@@ -2122,8 +2420,8 @@ impl NodeMap {
     /// The bound in force comes from [`NodeMap::limit`]. Where nothing
     /// declares one, the GenICam Standard v2.1.1 §3.2 defaults apply: the
     /// integer's whole range and an increment of 1, or the largest and
-    /// smallest double. A `<Float>` has no increment in this model, so `.Inc`
-    /// on one is an evaluation error rather than a guess.
+    /// smallest double. A `<Float>` has no default increment, so `.Inc` on
+    /// one that declares none is an evaluation error rather than a guess.
     fn resolve_limit(
         &self,
         formula: &str,
@@ -2191,8 +2489,8 @@ impl NodeMap {
     /// GenICam Standard v2.1.1 §2.8.5 has an `<Integer>` merge its value and
     /// its "Minimum, Maximum, Increment ... from different sources": constants
     /// in `<Min>`/`<Max>`/`<Inc>`, or "pointers to other IInteger nodes" in
-    /// `<pMin>`/`<pMax>`/`<pInc>`; §2.8.9 gives a `<Float>` the same (without
-    /// an increment we track). A pointer wins over a constant. A node that
+    /// `<pMin>`/`<pMax>`/`<pInc>`; §2.8.9 gives a `<Float>` the same (its
+    /// increment is reported, not verified on writing). A pointer wins over a constant. A node that
     /// declares neither takes the bound of the node its `<pValue>` names —
     /// otherwise SFNC `Width`, an `<Integer>` over an `<IntReg>`, would have
     /// none — and an indexed node that of the node its index selects now.
@@ -2238,7 +2536,7 @@ impl NodeMap {
                     let (pointer, declared) = match which {
                         Limit::Min => (node.p_min.as_deref(), node.min),
                         Limit::Max => (node.p_max.as_deref(), node.max),
-                        Limit::Inc => return Ok(None),
+                        Limit::Inc => (node.p_inc.as_deref(), node.inc),
                     };
                     if let Some(pointer) = pointer {
                         let value = self.resolve_value(pointer, io, stack)?;
@@ -2246,6 +2544,11 @@ impl NodeMap {
                     }
                     if let Some(value) = declared {
                         return Ok(Some(SkValue::Float(value)));
+                    }
+                    // A float's increment is its own: it is not taken from
+                    // the node its `<pValue>` names, whose scale is not its.
+                    if which == Limit::Inc {
+                        return Ok(None);
                     }
                     match node.pvalue.as_deref() {
                         Some(pv) => Some(pv),
@@ -2468,18 +2771,18 @@ impl NodeMap {
     fn get_enum_numeric(&self, name: &str, io: &dyn RegisterIo) -> Result<i64, GenApiError> {
         let entry = self.get_enum(name, io)?;
         let node = self.get_enum_node(name)?;
-        {
-            let mut mapping = node.mapping_cache.borrow_mut();
-            if mapping.is_none() {
-                *mapping = Some(self.build_enum_mapping(node, io)?);
+        let value_of = |mapping: &EnumMapping| mapping.by_name.get(&entry).copied();
+        let cached = node.mapping_cache.borrow().as_ref().and_then(value_of);
+        let value = match cached {
+            Some(value) => Some(value),
+            None => {
+                let mapping = self.build_enum_mapping(node, io)?;
+                let value = value_of(&mapping);
+                node.mapping_cache.replace(Some(mapping));
+                value
             }
-            if let Some(map) = mapping.as_ref()
-                && let Some(value) = map.by_name.get(&entry)
-            {
-                return Ok(*value);
-            }
-        }
-        Err(GenApiError::EnumNoSuchEntry {
+        };
+        value.ok_or_else(|| GenApiError::EnumNoSuchEntry {
             node: name.to_string(),
             entry,
         })
@@ -2668,6 +2971,16 @@ impl NodeMap {
         value: f64,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
+        self.write_converter(name, value, io, &mut HashSet::new())
+    }
+
+    fn write_converter(
+        &mut self,
+        name: &str,
+        value: f64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         // A converter can carry its own `pIsAvailable` or `pIsLocked`; the
         // node it writes through is checked again when the write reaches it.
         self.ensure_writable_now(name, &AccessMode::RW, io)?;
@@ -2681,9 +2994,12 @@ impl NodeMap {
             eval_mode(node.output),
             io,
         )?;
-        self.write_converter_raw(&p_value, raw, io)?;
-        self.invalidate_dependents(name);
-        Ok(())
+        let written = Written::Number(SkValue::Float(value));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.write_number(&p_value, raw, io, stack)?;
+            map.invalidate_dependents(name);
+            Ok(())
+        })
     }
 
     /// Write an IntConverter feature value through its `<FormulaTo>`.
@@ -2692,6 +3008,16 @@ impl NodeMap {
         name: &str,
         value: i64,
         io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        self.write_int_converter(name, value, io, &mut HashSet::new())
+    }
+
+    fn write_int_converter(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
     ) -> Result<(), GenApiError> {
         // A converter can carry its own `pIsAvailable` or `pIsLocked`; the
         // node it writes through is checked again when the write reaches it.
@@ -2706,9 +3032,12 @@ impl NodeMap {
             EvalMode::Integer,
             io,
         )?;
-        self.write_converter_raw(&p_value, raw, io)?;
-        self.invalidate_dependents(name);
-        Ok(())
+        let written = Written::Number(SkValue::Int(value));
+        self.write_in_order(name, written, io, stack, |map, stack| {
+            map.write_number(&p_value, raw, io, stack)?;
+            map.invalidate_dependents(name);
+            Ok(())
+        })
     }
 
     /// Evaluate a converter's `<FormulaTo>` to the raw value to write.
@@ -2736,20 +3065,6 @@ impl NodeMap {
         }
         let raw = self.eval_formula(name, ast_to, vars_to, &overrides, mode, io, &mut stack)?;
         Ok((p_value.to_string(), raw))
-    }
-
-    fn write_converter_raw(
-        &mut self,
-        p_value: &str,
-        raw: SkValue,
-        io: &dyn RegisterIo,
-    ) -> Result<(), GenApiError> {
-        match self.nodes.get(p_value) {
-            Some(Node::Float(_)) => self.set_float(p_value, raw.as_f64(), io),
-            Some(Node::Boolean(_)) => self.set_bool(p_value, raw.is_truthy(), io),
-            Some(_) => self.set_integer(p_value, sk_to_i64(p_value, raw)?, io),
-            None => Err(GenApiError::NodeNotFound(p_value.to_string())),
-        }
     }
 
     /// Read a String feature value using the provided transport.
@@ -2817,11 +3132,21 @@ impl NodeMap {
             return Ok(());
         };
         let (address, len) = self.locate_for_write(name, addressing, io)?;
+        // A value the register cannot hold is refused, not cut short: what
+        // the device would then keep is not what the caller wrote. One that
+        // fills the register exactly has no room for a terminator, and needs
+        // none (the read stops at the register's end as at a NUL).
+        let bytes = value.as_bytes();
+        if bytes.len() > len as usize {
+            return Err(GenApiError::InvalidText {
+                name: name.to_string(),
+                expected: "a string that fits the register",
+                text: value.to_string(),
+            });
+        }
         // Build byte buffer with null termination
         let mut buf = vec![0u8; len as usize];
-        let bytes = value.as_bytes();
-        let copy_len = bytes.len().min(len as usize);
-        buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        buf[..bytes.len()].copy_from_slice(bytes);
         io.write(address, &buf)?;
         self.invalidate_dependents(name);
         if self.keeps_written(name) {
@@ -3045,6 +3370,8 @@ fn build_node(
             pvalue,
             p_min,
             p_max,
+            inc,
+            p_inc,
             value,
             indexed,
             encoding,
@@ -3055,7 +3382,7 @@ fn build_node(
             if let Some(ref addr) = addressing {
                 register_addressing_dependency(dependents, &name, addr);
             }
-            for provider in [&pvalue, &p_min, &p_max].into_iter().flatten() {
+            for provider in [&pvalue, &p_min, &p_max, &p_inc].into_iter().flatten() {
                 dependents
                     .entry(provider.clone())
                     .or_default()
@@ -3077,6 +3404,8 @@ fn build_node(
                 pvalue,
                 p_min,
                 p_max,
+                inc,
+                p_inc,
                 value,
                 indexed: indexed.map(Indexed::new),
                 encoding,

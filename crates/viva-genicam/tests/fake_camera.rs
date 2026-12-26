@@ -1161,6 +1161,105 @@ async fn test_probe_leaves_the_size_alone_when_no_test_packet_returns() {
     _cam.stop().await;
 }
 
+/// `StreamOptions::probe(false)` is `StreamBuilder::probe(false)` for
+/// `Camera::open_stream`: the requested size stands, written once, and the
+/// camera is asked for no test packet. Behind a path narrower than the
+/// request, the default negotiates down and `probe(false)` does not.
+#[test]
+fn stream_options_can_turn_the_probe_off() {
+    use viva_fake_gige::GvcpCommand;
+    use viva_genicam::StreamOptions;
+
+    const PATH_CEILING: u32 = 4000;
+    const REQUESTED: u32 = 4096;
+
+    let fake_runtime = tokio::runtime::Runtime::new().expect("runtime for the fake");
+    let cam = fake_runtime.block_on(common::TestCamera::start_with(|b| {
+        b.max_on_wire(PATH_CEILING)
+    }));
+    let info = gige::DeviceInfo::from_ip(std::net::Ipv4Addr::LOCALHOST);
+    let mut camera = viva_genicam::blocking::connect(&info).expect("connect");
+    let requested = || {
+        StreamOptions::new()
+            .iface(loopback_iface())
+            .packet_size(REQUESTED)
+    };
+
+    let probed = camera.open_stream(requested()).expect("open the stream");
+    assert_eq!(
+        probed.params().packet_size,
+        PATH_CEILING,
+        "the probe is on by default"
+    );
+    drop(probed);
+
+    let scps = gige::consts::STREAM_CHANNEL_BASE + gige::consts::STREAM_PACKET_SIZE;
+    cam.fake().commands().reset();
+    let literal = camera
+        .open_stream(requested().probe(false))
+        .expect("open the stream");
+    assert_eq!(literal.params().packet_size, REQUESTED);
+    assert_eq!(
+        cam.fake().commands().at(GvcpCommand::WriteReg, scps),
+        1,
+        "the requested size is written once, and no test packet is asked for"
+    );
+    drop(literal);
+
+    // The default policy starts from the size the camera holds, and keeps it.
+    cam.fake().commands().reset();
+    let preserved = camera
+        .open_stream(StreamOptions::new().iface(loopback_iface()).probe(false))
+        .expect("open the stream");
+    assert_eq!(preserved.params().packet_size, REQUESTED);
+    assert_eq!(cam.fake().commands().at(GvcpCommand::WriteReg, scps), 0);
+
+    drop(preserved);
+    drop(camera);
+    fake_runtime.block_on(cam.stop());
+}
+
+/// A camera may still be sending an earlier acquisition when a new stream's
+/// channel is configured. What arrives before the stream is open is not part
+/// of it. The path probe discarded that while it waited for its test packets,
+/// so this opens a stream with the probe off, and one at a size too small to
+/// be probed. The camera takes 400 ms to say whether it can resend, and sends
+/// several frames meanwhile.
+#[test]
+fn a_stream_does_not_start_with_frames_sent_before_it_was_open() {
+    use viva_genicam::StreamOptions;
+
+    let fake_runtime = tokio::runtime::Runtime::new().expect("runtime for the fake");
+    let cam = fake_runtime.block_on(common::TestCamera::start_with(|b| {
+        b.delay_ack(gige::consts::GVCP_CAPABILITY, Duration::from_millis(400))
+    }));
+    let info = gige::DeviceInfo::from_ip(std::net::Ipv4Addr::LOCALHOST);
+    for options in [
+        StreamOptions::new().packet_size(4000).probe(false),
+        StreamOptions::new().packet_size(1500),
+    ] {
+        let mut camera = viva_genicam::blocking::connect(&info).expect("connect");
+        let before = cam.fake().blocks_sent();
+        camera.acquisition_start().expect("an earlier acquisition");
+        let mut stream = camera
+            .open_stream(options.iface(loopback_iface()))
+            .expect("open the stream");
+        let sent = cam.fake().blocks_sent() - before;
+        let first = stream
+            .next_frame_blocking(Duration::from_secs(5))
+            .expect("a frame")
+            .expect("the stream is open");
+        // Half, not all: a frame or two may be sent before `sent` is read.
+        assert!(
+            first.block_id > sent / 2,
+            "the stream began with block {} of the {sent} sent before it was open",
+            first.block_id
+        );
+        camera.acquisition_stop().expect("stop");
+    }
+    fake_runtime.block_on(cam.stop());
+}
+
 /// Check the fake's GVSP **bytes** against the specification's field tables,
 /// with none of our own receive path in between (backlog `TC-04`, ADR-0019).
 ///

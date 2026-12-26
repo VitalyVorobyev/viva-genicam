@@ -74,13 +74,15 @@ class FrameStream:
     that controls the camera does.
     """
 
-    __slots__ = ("_native", "_camera", "_started", "_controls")
+    __slots__ = ("_native", "_camera", "_started", "_controls", "_packet_size")
 
     def __init__(self, native: Any, camera: Any, controls: bool = True) -> None:
         self._native = native
         self._camera = camera
         self._started = False
         self._controls = controls
+        # Kept here: the native stream cannot be read while a thread waits in it.
+        self._packet_size = native.packet_size
 
     def __enter__(self) -> "FrameStream":
         if self._controls:
@@ -105,7 +107,9 @@ class FrameStream:
     def next_frame(self, timeout_ms: Optional[int] = None) -> Optional[Frame]:
         """Pull the next frame with an optional per-call timeout in ms.
 
-        Returns ``None`` on a clean stream end; raises on error or timeout.
+        Returns ``None`` on a clean stream end. Raises ``vg.TimeoutError``
+        when nothing arrives in time, and a plain ``TransportError`` when the
+        stream fails.
         """
         native = self._native.next_frame(timeout_ms)
         return None if native is None else Frame(native)
@@ -116,7 +120,9 @@ class FrameStream:
 
         :meth:`next_frame` hands out event data as a frame of raw bytes;
         this tells the two apart. A USB3 Vision stream returns frames.
-        Returns ``None`` on a clean stream end; raises on error or timeout.
+        Returns ``None`` on a clean stream end. Raises ``vg.TimeoutError``
+        when nothing arrives in time, and a plain ``TransportError`` when the
+        stream fails.
         """
         native = self._native.next_block(timeout_ms)
         if native is None:
@@ -128,6 +134,14 @@ class FrameStream:
     def stats(self) -> StreamStats:
         """The stream's counters so far."""
         return StreamStats.from_dict(self._native.stats())
+
+    @property
+    def packet_size(self) -> Optional[int]:
+        """The GVSP packet size the stream receives, in bytes
+        (``GevSCPSPacketSize``). It can be less than the size asked for: the
+        camera may clamp it, and the path probe lowers it to what the network
+        carries. ``None`` on USB3 Vision."""
+        return self._packet_size
 
     def close(self) -> None:
         self._native.close()

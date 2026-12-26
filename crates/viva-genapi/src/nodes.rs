@@ -182,12 +182,13 @@ impl Node {
         }
     }
 
-    /// `<Inc>` as the XML declares it; see [`Node::min`]. Only an Integer
-    /// declares one: a Float's increment is not verified on writing (GenICam
-    /// Standard v2.1.1 §2.8.9) and is not stored.
+    /// `<Inc>` as the XML declares it; see [`Node::min`]. A Float's increment
+    /// is reported but not verified on writing (GenICam Standard v2.1.1
+    /// §2.8.9).
     pub fn inc(&self) -> Option<Value> {
         match self {
             Node::Integer(n) => n.inc.map(Value::Int),
+            Node::Float(n) => n.inc.map(Value::Float),
             _ => None,
         }
     }
@@ -328,6 +329,11 @@ pub struct FloatNode {
     pub p_min: Option<String>,
     /// Node providing the dynamic maximum.
     pub p_max: Option<String>,
+    /// `<Inc>`, when declared: reported, not verified on writing (GenICam
+    /// Standard v2.1.1 §2.8.9).
+    pub inc: Option<f64>,
+    /// Node providing the dynamic increment.
+    pub p_inc: Option<String>,
     /// `<Value>`: the start value of a floating `<Float>`, one with no
     /// register behind it (GenICam Standard v2.1.1 §2.8.9).
     pub value: Option<f64>,

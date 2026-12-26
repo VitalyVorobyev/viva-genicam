@@ -1108,6 +1108,13 @@ pub enum NodeDecl {
         /// Node providing the dynamic maximum.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p_max: Option<String>,
+        /// `<Inc>`; `None` when the XML declares none. Reported, not verified
+        /// on writing (GenICam Standard v2.1.1 §2.8.9).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inc: Option<f64>,
+        /// Node providing the dynamic increment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        p_inc: Option<String>,
         /// `<Value>`: the start value of a floating `<Float>`, one with no
         /// register and no `<pValue>` (GenICam Standard v2.1.1 §2.8.9).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3057,6 +3064,23 @@ mod tests {
         assert_eq!(meta("A").tooltip.as_deref(), Some("shared"));
         assert_eq!(meta("B").visibility, Visibility::Guru, "its own wins");
         assert_eq!(meta("A").ignored, vec!["Extension".to_string()]);
+    }
+
+    /// GenICam Standard v2.1.1 §2.8.9: a `<Float>` declares `<Inc>` or
+    /// `<pInc>`, as an `<Integer>` does.
+    #[test]
+    fn a_float_keeps_its_increment() {
+        let model = parse_fragment(
+            r#"<Float Name="A"><Value>1</Value><Inc>0.5</Inc></Float>
+               <Float Name="B"><pValue>R</pValue><pInc>RInc</pInc></Float>"#,
+        );
+        let float = |name: &str| match model.nodes.iter().find(|n| n.name() == name) {
+            Some(NodeDecl::Float { inc, p_inc, .. }) => (*inc, p_inc.clone()),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(float("A"), (Some(0.5), None));
+        assert_eq!(float("B"), (None, Some("RInc".to_string())));
+        assert!(model.ignored().is_empty(), "{:?}", model.ignored());
     }
 
     /// GA-14: `<Streamable>` on every node kind that GenICam Standard v2.1.1

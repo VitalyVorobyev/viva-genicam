@@ -2122,8 +2122,8 @@ impl NodeMap {
     /// The bound in force comes from [`NodeMap::limit`]. Where nothing
     /// declares one, the GenICam Standard v2.1.1 §3.2 defaults apply: the
     /// integer's whole range and an increment of 1, or the largest and
-    /// smallest double. A `<Float>` has no increment in this model, so `.Inc`
-    /// on one is an evaluation error rather than a guess.
+    /// smallest double. A `<Float>` has no default increment, so `.Inc` on
+    /// one that declares none is an evaluation error rather than a guess.
     fn resolve_limit(
         &self,
         formula: &str,
@@ -2191,8 +2191,8 @@ impl NodeMap {
     /// GenICam Standard v2.1.1 §2.8.5 has an `<Integer>` merge its value and
     /// its "Minimum, Maximum, Increment ... from different sources": constants
     /// in `<Min>`/`<Max>`/`<Inc>`, or "pointers to other IInteger nodes" in
-    /// `<pMin>`/`<pMax>`/`<pInc>`; §2.8.9 gives a `<Float>` the same (without
-    /// an increment we track). A pointer wins over a constant. A node that
+    /// `<pMin>`/`<pMax>`/`<pInc>`; §2.8.9 gives a `<Float>` the same (its
+    /// increment is reported, not verified on writing). A pointer wins over a constant. A node that
     /// declares neither takes the bound of the node its `<pValue>` names —
     /// otherwise SFNC `Width`, an `<Integer>` over an `<IntReg>`, would have
     /// none — and an indexed node that of the node its index selects now.
@@ -2238,7 +2238,7 @@ impl NodeMap {
                     let (pointer, declared) = match which {
                         Limit::Min => (node.p_min.as_deref(), node.min),
                         Limit::Max => (node.p_max.as_deref(), node.max),
-                        Limit::Inc => return Ok(None),
+                        Limit::Inc => (node.p_inc.as_deref(), node.inc),
                     };
                     if let Some(pointer) = pointer {
                         let value = self.resolve_value(pointer, io, stack)?;
@@ -2246,6 +2246,11 @@ impl NodeMap {
                     }
                     if let Some(value) = declared {
                         return Ok(Some(SkValue::Float(value)));
+                    }
+                    // A float's increment is its own: it is not taken from
+                    // the node its `<pValue>` names, whose scale is not its.
+                    if which == Limit::Inc {
+                        return Ok(None);
                     }
                     match node.pvalue.as_deref() {
                         Some(pv) => Some(pv),
@@ -3045,6 +3050,8 @@ fn build_node(
             pvalue,
             p_min,
             p_max,
+            inc,
+            p_inc,
             value,
             indexed,
             encoding,
@@ -3055,7 +3062,7 @@ fn build_node(
             if let Some(ref addr) = addressing {
                 register_addressing_dependency(dependents, &name, addr);
             }
-            for provider in [&pvalue, &p_min, &p_max].into_iter().flatten() {
+            for provider in [&pvalue, &p_min, &p_max, &p_inc].into_iter().flatten() {
                 dependents
                     .entry(provider.clone())
                     .or_default()
@@ -3077,6 +3084,8 @@ fn build_node(
                 pvalue,
                 p_min,
                 p_max,
+                inc,
+                p_inc,
                 value,
                 indexed: indexed.map(Indexed::new),
                 encoding,

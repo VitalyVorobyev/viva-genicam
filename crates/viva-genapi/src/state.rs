@@ -260,15 +260,16 @@ impl NodeMap {
                         }
                     }
                 };
+                // Only a `<Float>` declares an increment.
+                let inc = match node {
+                    Node::Float(n) => bound(Limit::Inc, n.inc),
+                    _ => None,
+                };
                 let range = match (
                     bound(Limit::Min, declared_min),
                     bound(Limit::Max, declared_max),
                 ) {
-                    (Some(min), Some(max)) => Some(ValueRange {
-                        min,
-                        max,
-                        inc: None,
-                    }),
+                    (Some(min), Some(max)) => Some(ValueRange { min, max, inc }),
                     _ => None,
                 };
                 (range, unit)

@@ -45,20 +45,23 @@ release opens with what to read before upgrading.
   socket while it was being set up. The packet-size probe threw that away as a
   side effect, but it does not run for a size of 1500 bytes or less ([#259]).
 - **A string longer than its register is refused.** `set_string` returns
-  `InvalidText` and writes nothing, where it wrote the first bytes that fit.
+  `InvalidText` and writes nothing, where it wrote the first bytes that fit
+  ([#266]).
 - **A `<Float>`'s `<Inc>` and `<pInc>` are read.** `FeatureState::range` reports
   the increment, and `Node::inc` returns it; it is not verified on writing
-  (§2.8.9). `NodeDecl::Float` and `FloatNode` gain `inc` and `p_inc`.
+  (§2.8.9). `NodeDecl::Float` and `FloatNode` gain `inc` and `p_inc`
+  ([#265]).
 - **A `<StructEntry>` honours `<pIsImplemented>`, `<pIsAvailable>` and
   `<pIsLocked>`.** Its own, else its `<StructReg>`'s (§2.8.6): they were read
-  past, so an unavailable entry reported itself available and accepted writes.
+  past, so an unavailable entry reported itself available and accepted writes
+  ([#262]).
 - **A feature over a register the device reports unavailable is unavailable.**
   `is_implemented` and `is_available` also evaluate the predicates of each node
-  the feature takes its value from through `<pValue>`, so `feature_state`
-  reports it, and a write to it is refused as `Unavailable`.
+  the feature takes its value from through `<pValue>`, so `feature_state` no
+  longer reports it available; a write to it was refused before, too ([#264]).
 - **An `<Enumeration>` can be a `<pIndex>`, `<pAddress>` or `<pLength>`
   provider.** The reference was refused as "an Enumeration, not an Integer";
-  its integer value is now read, as in a formula.
+  its integer value is now read, as in a formula ([#263]).
 - **A feature over an `<Enumeration>` can be read and written.** A `<Boolean>`
   or `<Enumeration>` whose `<pValue>` names one was refused as "an Enumeration,
   not an Integer", as `VCDTriggerEnable` is on The Imaging Source's DMK
@@ -72,6 +75,11 @@ release opens with what to read before upgrading.
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257
 [#258]: https://github.com/VitalyVorobyev/viva-genicam/pull/258
 [#259]: https://github.com/VitalyVorobyev/viva-genicam/pull/259
+[#262]: https://github.com/VitalyVorobyev/viva-genicam/pull/262
+[#263]: https://github.com/VitalyVorobyev/viva-genicam/pull/263
+[#264]: https://github.com/VitalyVorobyev/viva-genicam/pull/264
+[#265]: https://github.com/VitalyVorobyev/viva-genicam/pull/265
+[#266]: https://github.com/VitalyVorobyev/viva-genicam/pull/266
 
 ## Releases
 

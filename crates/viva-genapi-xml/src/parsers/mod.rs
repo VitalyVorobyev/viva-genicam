@@ -106,6 +106,8 @@ pub(crate) fn embedded_knives(element: &str) -> Result<Vec<NodeDecl>, XmlError> 
 pub(crate) const TAG_VALUE: &str = "Value";
 /// XML element referencing another node supplying the value at runtime.
 pub(crate) const TAG_P_VALUE: &str = "pValue";
+/// XML element naming a node that also receives every value written.
+pub(crate) const TAG_P_VALUE_COPY: &str = "pValueCopy";
 /// XML element specifying a user friendly label.
 pub(crate) const TAG_DISPLAY_NAME: &str = "DisplayName";
 /// XML element for node visibility level.
@@ -435,6 +437,8 @@ pub(crate) struct NodeMetaBuilder {
     pub streamable: bool,
     pub cachable: Option<crate::CachingMode>,
     pub polling_time_ms: Option<u64>,
+    /// `<pValueCopy>` targets, as [`NodeMeta::value_copies`](crate::NodeMeta::value_copies).
+    pub value_copies: Vec<String>,
     /// Child elements read past, as [`NodeMeta::ignored`](crate::NodeMeta::ignored).
     pub ignored: Vec<String>,
 }
@@ -504,6 +508,14 @@ impl NodeMetaBuilder {
             TAG_POLLING_TIME => {
                 let text = read_text_start(reader, event)?;
                 self.polling_time_ms = parse_polling_time(&text);
+                Ok(true)
+            }
+            TAG_P_VALUE_COPY => {
+                let text = read_text_start(reader, event)?;
+                let target = text.trim();
+                if !target.is_empty() {
+                    self.value_copies.push(target.to_string());
+                }
                 Ok(true)
             }
             _ => Ok(false),
@@ -588,6 +600,7 @@ impl NodeMetaBuilder {
             streamable: self.streamable,
             cachable: self.cachable,
             polling_time_ms: self.polling_time_ms,
+            value_copies: self.value_copies,
             ignored: self.ignored,
         }
     }
@@ -607,6 +620,7 @@ fn is_meta_tag(tag: &str) -> bool {
             | TAG_CACHABLE
             | TAG_CACHEABLE
             | TAG_POLLING_TIME
+            | TAG_P_VALUE_COPY
     )
 }
 

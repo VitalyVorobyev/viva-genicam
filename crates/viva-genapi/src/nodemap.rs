@@ -680,7 +680,44 @@ impl NodeMap {
     }
 
     /// Write an integer feature and update dependent caches.
+    ///
+    /// A node that declares `<pValueCopy>` targets writes each of them the
+    /// same value, in declaration order, once the node itself is written
+    /// (GenICam Standard v2.1.1 §2.8.5). A copy that fails is reported after
+    /// the writes before it have reached the device.
     pub fn set_integer(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        self.write_integer(name, value, io)?;
+        self.write_integer_copies(name, value, io)
+    }
+
+    /// Write `value` to each `<pValueCopy>` target of `name`, in order.
+    fn write_integer_copies(
+        &mut self,
+        name: &str,
+        value: i64,
+        io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        for target in self.value_copies(name) {
+            debug!(node = %name, %target, value, "write pValueCopy");
+            self.set_integer(&target, value, io)?;
+        }
+        Ok(())
+    }
+
+    /// `name`'s `<pValueCopy>` targets, in declaration order.
+    fn value_copies(&self, name: &str) -> Vec<String> {
+        self.nodes
+            .get(name)
+            .map(|node| node.meta().value_copies.clone())
+            .unwrap_or_default()
+    }
+
+    fn write_integer(
         &mut self,
         name: &str,
         value: i64,
@@ -838,7 +875,25 @@ impl NodeMap {
     }
 
     /// Write a floating point feature using the scale/offset conversion.
+    ///
+    /// A node that declares `<pValueCopy>` targets writes each of them the
+    /// same value, in declaration order, once the node itself is written
+    /// (GenICam Standard v2.1.1 §2.8.5).
     pub fn set_float(
+        &mut self,
+        name: &str,
+        value: f64,
+        io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        self.write_float(name, value, io)?;
+        for target in self.value_copies(name) {
+            debug!(node = %name, %target, value, "write pValueCopy");
+            self.set_float(&target, value, io)?;
+        }
+        Ok(())
+    }
+
+    fn write_float(
         &mut self,
         name: &str,
         value: f64,
@@ -989,12 +1044,26 @@ impl NodeMap {
     /// GenApi refuses it. The mvBlueFOX3-2004G accepted a write of
     /// `TestPattern=GreyHorizontalRamp`, which it does not implement, read it
     /// back, and streamed zeros.
+    ///
+    /// The entry's value is also written to each `<pValueCopy>` target, in
+    /// declaration order (GenICam Standard v2.1.1 §2.8.5).
     pub fn set_enum(
         &mut self,
         name: &str,
         entry: &str,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
+        let raw = self.write_enum(name, entry, io)?;
+        self.write_integer_copies(name, raw, io)
+    }
+
+    /// Write the entry and return its integer value.
+    fn write_enum(
+        &mut self,
+        name: &str,
+        entry: &str,
+        io: &dyn RegisterIo,
+    ) -> Result<i64, GenApiError> {
         let node = self.get_enum_node(name)?;
         self.ensure_writable_now(name, &node.access, io)?;
         let entry_decl = node
@@ -1021,7 +1090,7 @@ impl NodeMap {
             node.invalidate();
             self.note_entry(name, self_clearing);
             self.invalidate_dependents(name);
-            return Ok(());
+            return Ok(raw);
         }
         // A floating enumeration has no register: the entry lives here, as a
         // floating integer's value does (GenICam Standard v2.1.1 §2.8.5).
@@ -1030,7 +1099,7 @@ impl NodeMap {
             node.floating.replace(Some(raw));
             node.value_cache.replace(None);
             self.invalidate_dependents(name);
-            return Ok(());
+            return Ok(raw);
         }
         let addressing = node
             .addressing
@@ -1043,7 +1112,7 @@ impl NodeMap {
         node.value_cache.replace(None);
         self.note_entry(name, self_clearing);
         self.invalidate_dependents(name);
-        Ok(())
+        Ok(raw)
     }
 
     /// Whether `entry` of the enumeration `name` can be selected now: its
@@ -1493,7 +1562,26 @@ impl NodeMap {
     }
 
     /// Write a boolean feature.
+    ///
+    /// The on or off value is also written to each `<pValueCopy>` target, in
+    /// declaration order (GenICam Standard v2.1.1 §2.8.5).
     pub fn set_bool(
+        &mut self,
+        name: &str,
+        value: bool,
+        io: &dyn RegisterIo,
+    ) -> Result<(), GenApiError> {
+        self.write_bool(name, value, io)?;
+        let node = self.get_bool_node(name)?;
+        let raw = if value {
+            node.on_value.unwrap_or(1)
+        } else {
+            node.off_value.unwrap_or(0)
+        };
+        self.write_integer_copies(name, raw, io)
+    }
+
+    fn write_bool(
         &mut self,
         name: &str,
         value: bool,

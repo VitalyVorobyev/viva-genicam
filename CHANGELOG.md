@@ -10,6 +10,13 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A write to a node with `<pValueCopy>` targets reaches them.** `set_integer`,
+  `set_float`, `set_enum` and `set_bool` write the value to each target, in
+  declaration order, after the node itself (GenICam Standard v2.1.1 §2.8.5).
+  `NodeMeta` gains `value_copies`.
+
 ## Releases
 
 | Series | Releases | File |

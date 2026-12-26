@@ -1289,3 +1289,90 @@ fn an_embedded_intswissknife_is_an_address_term() {
     );
     assert!(nodemap.skipped().is_empty(), "{:?}", nodemap.skipped());
 }
+
+// ── <pValueCopy> ────────────────────────────────────────────────────────────
+
+/// An `<Integer>` over `GainReg` that copies every write to two shadow
+/// registers (GA-51): a shape found in the descriptions of shipping cameras
+/// and frame grabbers.
+const VALUE_COPY_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Gain">
+    <pValue>GainReg</pValue>
+    <pValueCopy>ShadowA</pValueCopy>
+    <pValueCopy>ShadowB</pValueCopy>
+  </Integer>
+  <IntReg Name="GainReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="ShadowA"><Address>0x200</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="ShadowB"><Address>0x204</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>LittleEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// GenICam Standard v2.1.1 §2.8.5: "SetValue writes to the pValue and the
+/// pValueCopy sub-nodes in the order in which they are given."
+#[test]
+fn an_integer_write_reaches_its_value_and_every_copy_in_order() {
+    let mut nodemap = nodemap(VALUE_COPY_XML);
+    let io = MemIo::default();
+    nodemap.set_integer("Gain", 77, &io).expect("write");
+    assert_eq!(
+        io.writes(),
+        vec![
+            (0x100, 77u32.to_le_bytes().to_vec()),
+            (0x200, 77u32.to_le_bytes().to_vec()),
+            (0x204, 77u32.to_le_bytes().to_vec()),
+        ]
+    );
+    assert!(nodemap.ignored().is_empty(), "{:?}", nodemap.ignored());
+}
+
+/// A copy is written only after its node is: a refused write reaches nothing.
+#[test]
+fn a_refused_write_is_not_copied() {
+    let mut nodemap = nodemap(
+        r#"<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Gain"><pValue>GainReg</pValue><pValueCopy>Shadow</pValueCopy><Max>10</Max></Integer>
+  <IntReg Name="GainReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <IntReg Name="Shadow"><Address>0x200</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    let io = MemIo::default();
+    assert!(nodemap.set_integer("Gain", 11, &io).is_err());
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+}
+
+/// An enumeration copies its entry's integer value, a boolean its on or off
+/// value, a float its value.
+#[test]
+fn enumerations_booleans_and_floats_copy_their_writes() {
+    let mut nodemap = nodemap(
+        r#"<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Enumeration Name="Mode"><EnumEntry Name="Off"><Value>0</Value></EnumEntry><EnumEntry Name="On"><Value>5</Value></EnumEntry><pValue>ModeReg</pValue><pValueCopy>ModeShadow</pValueCopy></Enumeration>
+  <Boolean Name="Flag"><pValue>FlagReg</pValue><OnValue>3</OnValue><OffValue>2</OffValue><pValueCopy>FlagShadow</pValueCopy></Boolean>
+  <Float Name="Level"><pValue>LevelReg</pValue><pValueCopy>LevelShadow</pValueCopy></Float>
+  <IntReg Name="ModeReg"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="ModeShadow"><Address>0x104</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="FlagReg"><Address>0x108</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <IntReg Name="FlagShadow"><Address>0x10C</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></IntReg>
+  <FloatReg Name="LevelReg"><Address>0x110</Address><Length>8</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="LevelShadow"><Address>0x118</Address><Length>8</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    let io = MemIo::default();
+    nodemap.set_enum("Mode", "On", &io).expect("enum");
+    nodemap.set_bool("Flag", false, &io).expect("bool");
+    nodemap.set_float("Level", 2.5, &io).expect("float");
+    assert_eq!(
+        io.writes(),
+        vec![
+            (0x100, 5u32.to_le_bytes().to_vec()),
+            (0x104, 5u32.to_le_bytes().to_vec()),
+            (0x108, 2u32.to_le_bytes().to_vec()),
+            (0x10C, 2u32.to_le_bytes().to_vec()),
+            (0x110, 2.5f64.to_le_bytes().to_vec()),
+            (0x118, 2.5f64.to_le_bytes().to_vec()),
+        ]
+    );
+}

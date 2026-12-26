@@ -25,6 +25,11 @@ release opens with what to read before upgrading.
   carries less than announced**, such as a variable-height frame or event data;
   0.14.0 reported it incomplete. An image that lacks pixels there is still
   incomplete, and the packet is asked for again with resend on ([#269]).
+- **The packet-size probe settles on a multiple of 4 bytes.** It could end at a
+  size such as 6639, for example when a test packet was lost. A FLIR Blackfly S
+  then sends shifted image data once it has sent a packet again, and the frame
+  was reported complete. The size taken from the interface's MTU is rounded down
+  in the same way ([#PR]).
 
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
 

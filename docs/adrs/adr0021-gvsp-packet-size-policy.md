@@ -79,8 +79,9 @@ telling, since the test-packet request and the size share one register.
 2. Write / read-back `GevSCPSPacketSize` (SR-02).
 3. Run the existing GVSP test-packet probe (SR-13): control probe at the floor;
    if the device answers and `requested` fails, bisect to the largest size the
-   path delivers; if the device never answers probes, keep `requested` (do not
-   punish non-implementers by walking to 1500).
+   path delivers, in steps of 4 bytes (2026-12-28 amendment); if the device never
+   answers probes, keep `requested` (do not punish non-implementers by walking to
+   1500).
 4. Stream with the negotiated size.
 
 So `--auto` is not “magic unknown algorithm”; it is **NIC MTU first, then the
@@ -158,3 +159,23 @@ bytes.
 
 This is one model from one vendor. The rule stays as it is for the others: a
 camera that answers with another length loses the probe, not the stream.
+
+## Amendment — 2026-12-28 (#ISSUE)
+
+The probe settles on sizes in steps of 4 bytes. The bisection went down to the
+byte. A size such as 6639 reaches the host, but two FLIR Blackfly S cameras
+(BFS-PGE-31S4M, firmware 2201.0.192.0) send wrong images with it: after they
+have sent a packet again, they go on with the frame at a multiple of 4 bytes, and
+the rest of it is shifted by 1 to 3 bytes. Every packet has its right id and
+length, so the frame counts as complete. The cameras declare an increment of 1
+for `GevSCPSPacketSize`, so nothing they say warns of it.
+
+Measured with a fixed test pattern while the host's firewall dropped 10% of the
+packets: of the frames reported complete, 0 of 1,149 were wrong at the eight
+sizes tried that are multiples of 4 (1500 to 9000), and 1,116 of 1,117 at the
+eight that are not (1501 to 8999). Without a resend, no frame is wrong.
+
+So every size the library picks itself is a multiple of 4: what the probe
+settles on, also where it keeps the size the camera held, and the interface's
+MTU with `--auto` (an MTU of 1450 or 8950 is not one). That costs at most 3 bytes
+a packet. A size the caller sets and nothing probes stands as it is.

@@ -960,10 +960,12 @@ fn captured_warnings() -> &'static LogCapture {
 /// the real limit.
 ///
 /// So the fake accepts any size into the register and drops anything larger
-/// than 9198 in flight, and the probe has to land on exactly 9198.
+/// than 9198 in flight, and the probe has to land on 9196, the largest multiple
+/// of 4 that fits: some cameras shift the image at other sizes.
 #[tokio::test]
 async fn test_probe_finds_a_path_ceiling_the_device_does_not_report() {
     const PATH_CEILING: u32 = 9198;
+    const NEGOTIATED: u32 = 9196;
     // The reporter's host MTU, requested explicitly rather than via `None`:
     // the auto path would ask for whatever loopback's MTU is on the runner
     // (65 535 after clamping on Linux, 16 384 on macOS), not the reporter's.
@@ -977,8 +979,8 @@ async fn test_probe_finds_a_path_ceiling_the_device_does_not_report() {
 
     assert_eq!(
         frame_stream.params().packet_size,
-        PATH_CEILING,
-        "the probe must bisect to the largest size the path actually carries"
+        NEGOTIATED,
+        "the probe must bisect to the largest multiple of 4 the path carries"
     );
 
     // Landing on the right answer is only half of it: the device has to be left
@@ -1050,8 +1052,9 @@ async fn build_stream_keeping_device(
 /// Asking for a test packet *is* a write to `GevSCPSPacketSize` — bit 31 rides
 /// in the same register as the size — so a probe that does not put its answer
 /// back leaves the camera at the last size it happened to *test*. The bisection
-/// ends on a failing midpoint about half the time, and on the reporter's numbers
-/// it ends on exactly 9199 while reporting 9198.
+/// ends on a failing midpoint about half the time, and from the 16366 that the
+/// reporter's camera declares as its maximum it ends on 9200 while reporting
+/// 9196.
 ///
 /// That is `SR-02` again from the other direction: host and camera disagree
 /// about the stride, and this time we caused it. Asserting `params()` alone
@@ -1059,15 +1062,16 @@ async fn build_stream_keeping_device(
 #[tokio::test]
 async fn test_probe_leaves_the_device_holding_the_negotiated_size() {
     const PATH_CEILING: u32 = 9198;
-    const HOST_MTU: u32 = 16114;
+    const NEGOTIATED: u32 = 9196;
+    const REQUESTED: u32 = 16366;
 
     let cam = common::TestCamera::start_with(|b| b.max_on_wire(PATH_CEILING)).await;
     let device_info = discover_fake().await;
 
     let (stream, mut device) =
-        build_stream_keeping_device(&device_info, |b| b.packet_size(HOST_MTU)).await;
+        build_stream_keeping_device(&device_info, |b| b.packet_size(REQUESTED)).await;
 
-    assert_eq!(stream.params().packet_size, PATH_CEILING);
+    assert_eq!(stream.params().packet_size, NEGOTIATED);
 
     // The bisection only converges if the fake fires a test packet for each
     // probe, and `GevSCPSPacketSize` is one register — so every probe must have
@@ -1087,13 +1091,47 @@ async fn test_probe_leaves_the_device_holding_the_negotiated_size() {
         .await
         .expect("read GevSCPSPacketSize back");
     assert_eq!(
-        held, PATH_CEILING,
+        held, NEGOTIATED,
         "the device must be left holding the negotiated size, not the last one probed"
     );
 
     drop(stream);
     drop(device);
     cam.stop().await;
+}
+
+/// Every size the library picks itself is a multiple of 4: the interface's MTU,
+/// also below the smallest size that is probed, and a size the path carries as
+/// it is. A size the caller set stands where nothing is probed.
+#[tokio::test]
+async fn test_sizes_picked_by_the_library_are_multiples_of_4() {
+    for (mtu, explicit, probe, expected) in [
+        (Some(1450), None, true, 1448),
+        (Some(8950), None, true, 8948),
+        (Some(8950), None, false, 8948),
+        (None, Some(8999), true, 8996),
+        (None, Some(1450), true, 1450),
+        (None, Some(8999), false, 8999),
+    ] {
+        let case = format!("MTU {mtu:?}, size {explicit:?}, probe {probe}");
+        let cam = common::TestCamera::start_with(|b| b.max_on_wire(16_000)).await;
+        let device_info = discover_fake().await;
+        let (stream, mut device) = build_stream_keeping_device(&device_info, |b| {
+            let b = b.probe(probe);
+            match (mtu, explicit) {
+                (Some(mtu), _) => b.auto_packet_size().target_mtu(mtu),
+                (_, Some(size)) => b.packet_size(size),
+                _ => b,
+            }
+        })
+        .await;
+        assert_eq!(stream.params().packet_size, expected, "{case}");
+        let held = device.get_stream_packet_size(0).await.expect("read back");
+        assert_eq!(held, expected, "{case}");
+        drop(stream);
+        drop(device);
+        cam.stop().await;
+    }
 }
 
 /// A device that answers no test packet must be left as it was found.

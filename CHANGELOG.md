@@ -44,6 +44,8 @@ release opens with what to read before upgrading.
   camera still sending an earlier acquisition could fill the new stream's
   socket while it was being set up. The packet-size probe threw that away as a
   side effect, but it does not run for a size of 1500 bytes or less ([#259]).
+- **A string longer than its register is refused.** `set_string` returns
+  `InvalidText` and writes nothing, where it wrote the first bytes that fit.
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257

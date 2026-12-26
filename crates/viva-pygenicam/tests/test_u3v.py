@@ -65,3 +65,12 @@ def test_u3v_events_arrive_from_the_event_interface():
     assert features["EventExposureEnd"] == str(0x9001)
     assert int(features["EventExposureEndTimestamp"]) == event.ts_dev
     events.close()
+
+
+def test_a_u3v_event_wait_that_runs_out_is_a_timeout_error():
+    """With no stream open the fake sends no event."""
+    camera = FakeU3vCamera(width=64, height=48).connect()
+    with camera.events(["ExposureEnd"]) as events:
+        with pytest.raises(vg.TimeoutError, match="timeout waiting for an event"):
+            events.next_event(timeout_ms=200)
+

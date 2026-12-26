@@ -327,6 +327,14 @@ def test_events_and_their_features(camera, loopback_iface):
     assert values["EventExposureEndTimestamp"] == str(event.ts_dev)
 
 
+def test_an_event_wait_that_runs_out_is_a_timeout_error(camera, loopback_iface):
+    """With no stream open the fake sends no event."""
+    with camera.events(["ExposureEnd"], iface=loopback_iface) as events:
+        with pytest.raises(vg.TimeoutError, match="timeout waiting for an event") as raised:
+            events.next_event(timeout_ms=300)
+    assert isinstance(raised.value, vg.TransportError)
+
+
 def test_map_dev_ts_follows_time_calibrate(camera):
     assert camera.map_dev_ts(123_456) is None, "nothing to map with before a fit"
     camera.time_calibrate(samples=4, interval_ms=10)

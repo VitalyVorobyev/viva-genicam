@@ -27,6 +27,11 @@ release opens with what to read before upgrading.
   probe lowers it ([#259]).
 - **`FakeGigeCamera(max_on_wire=...)` in Python** drops stream packets larger
   than a size, as a network path narrower than both ends does ([#259]).
+- **`vg.TimeoutError`, a `TransportError`, in Python.** A wait for a frame or
+  an event that runs out raises it, so a caller can tell that from a stream
+  that failed without matching the message. A GigE Vision camera that has gone
+  away falls silent, so that is a `TimeoutError` too. `except
+  vg.TransportError:` still catches both ([#258]).
 
 ### Fixed
 
@@ -42,6 +47,7 @@ release opens with what to read before upgrading.
 
 [#256]: https://github.com/VitalyVorobyev/viva-genicam/pull/256
 [#257]: https://github.com/VitalyVorobyev/viva-genicam/pull/257
+[#258]: https://github.com/VitalyVorobyev/viva-genicam/pull/258
 [#259]: https://github.com/VitalyVorobyev/viva-genicam/pull/259
 
 ## Releases

@@ -14,7 +14,7 @@ use viva_genicam::{
 };
 
 use crate::camera::{lock_open, GigeCamera, U3vCamera};
-use crate::errors::{genicam_error, parse_error, transport_error, IntoPyErr};
+use crate::errors::{genicam_error, parse_error, timeout_error, IntoPyErr};
 use crate::evs::PyEvsBlock;
 use crate::frame::PyFrame;
 
@@ -78,10 +78,11 @@ pub(crate) enum PyBlock {
     Evs(PyEvsBlock),
 }
 
-/// A blocking read's result, its timeout as Python's `TransportError`.
+/// A blocking read's result, its timeout as `viva_genicam.TimeoutError`, a
+/// `TransportError`.
 fn timed<T>(result: Result<T, GenicamError>) -> PyResult<T> {
     match result {
-        Err(GenicamError::Timeout(_)) => Err(transport_error("timeout waiting for frame")),
+        Err(GenicamError::Timeout(_)) => Err(timeout_error("timeout waiting for frame")),
         other => other.into_py_err(),
     }
 }

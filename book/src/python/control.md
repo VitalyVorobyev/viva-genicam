@@ -120,11 +120,12 @@ except vg.TransportError as e:
 |---|---|
 | `GenApiError` | Nodemap evaluation: unknown feature, value out of range, predicate failed |
 | `TransportError` | GVCP/USB register read or write failed |
+| `TimeoutError` | A `TransportError`: a wait for a frame or an event ran out |
 | `ParseError` | User-supplied value couldn't be parsed per the node's type |
 | `MissingChunkFeatureError` | `configure_chunks()` on a camera whose XML has no chunk mode, selector or enable |
 | `UnsupportedPixelFormatError` | No RGB conversion path for the reported pixel format |
 
-All five inherit from `GenicamError`, so `except vg.GenicamError:` catches every
+All six inherit from `GenicamError`, so `except vg.GenicamError:` catches every
 error the bindings raise deliberately; a closed camera, and a GigE Vision call
 on a USB3 Vision camera, raise `GenicamError` itself. A panic in the Rust layer
 would surface as `pyo3_runtime.PanicException`, a `BaseException` that

@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use viva_genapi::swissknife::EvalError;
-use viva_genapi::{FeatureValue, GenApiError, NodeMap, RegisterIo, ValueRange};
+use viva_genapi::{AccessMode, FeatureValue, GenApiError, NodeMap, RegisterIo, ValueRange};
 
 /// Register memory that records every write in order. A read of an address
 /// nothing wrote returns zeros, as an idle device register would.
@@ -21,6 +21,8 @@ struct MemIo {
     reads: RefCell<Vec<u64>>,
     /// The address whose writes the device refuses.
     refused: Cell<Option<u64>>,
+    /// The address whose reads the device refuses.
+    unreadable: Cell<Option<u64>>,
 }
 
 impl MemIo {
@@ -59,6 +61,9 @@ impl MemIo {
 impl RegisterIo for MemIo {
     fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, GenApiError> {
         self.reads.borrow_mut().push(addr);
+        if self.unreadable.get() == Some(addr) {
+            return Err(GenApiError::io("the device refused the read"));
+        }
         Ok(self
             .regs
             .borrow()
@@ -1499,6 +1504,292 @@ fn a_feature_over_an_unavailable_register_is_unavailable() {
     assert_eq!(io.writes_to(0x100), vec![5u32.to_le_bytes().to_vec()]);
 }
 
+// ── Locks through <pValue> ──────────────────────────────────────────────────
+
+/// `ExposureTimeAbs` of the Basler acA1600-20gm (`Basler_acA1600_20gm.xml`),
+/// documentation and `<pInvalidator>`s left out: the feature (`:2133`) goes
+/// through a converter (`:19810`) to `ExposureTimeRaw` (`:2119`), and only that
+/// one declares predicates. Its three inquiry bits share a register (`:11577`,
+/// `:11589`, `:11655`).
+const CHAINED_LOCK_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="0" SchemaSubMinorVersion="1">
+  <Integer Name="ExposureTimeRaw" NameSpace="Standard">
+    <pIsImplemented>ExposureTimeRaw_InqPresenceFao</pIsImplemented>
+    <pIsAvailable>ExposureTimeRaw_InqAvailableFao</pIsAvailable>
+    <pIsLocked>ExposureTimeRaw_InqLockedFao</pIsLocked>
+    <Streamable>Yes</Streamable>
+    <pValue>ExposureTimeRaw_CtrlValueFao</pValue>
+    <pMin>ExposureTimeRaw_InqMinFao</pMin>
+    <pMax>ExposureTimeRaw_InqMaxFao</pMax>
+    <pInc>ExposureTimeRaw_InqIncFao</pInc>
+    <Representation>Linear</Representation>
+  </Integer>
+  <Float Name="ExposureTimeAbs" NameSpace="Standard">
+    <pValue>ExposureTimeAbs_CtrlValueFao</pValue>
+    <Unit>us</Unit>
+    <Representation>Linear</Representation>
+  </Float>
+  <Converter Name="ExposureTimeAbs_CtrlValueFao">
+    <pVariable Name="TIMEBASE_ENA">TimeBase_ns_InqAvailableFao</pVariable>
+    <pVariable Name="TIMEBASE">TimeBase_ns_ValueFao</pVariable>
+    <FormulaTo>(TIMEBASE_ENA = 1)?(FROM * 1000 / TIMEBASE):(FROM)</FormulaTo>
+    <FormulaFrom>(TIMEBASE_ENA = 1)?(TO * TIMEBASE / 1000):(TO)</FormulaFrom>
+    <pValue>ExposureTimeRaw</pValue>
+    <Slope>Increasing</Slope>
+  </Converter>
+  <MaskedIntReg Name="TimeBase_ns_InqAvailableFao"><Address>0x40440</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Bit>1</Bit><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <IntReg Name="TimeBase_ns_ValueFao"><Address>0x40448</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <MaskedIntReg Name="ExposureTimeRaw_InqPresenceFao"><Address>0x40460</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Bit>0</Bit><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <MaskedIntReg Name="ExposureTimeRaw_InqAvailableFao"><Address>0x40460</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Bit>1</Bit><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <MaskedIntReg Name="ExposureTimeRaw_InqLockedFao"><Address>0x40460</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Bit>3</Bit><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <IntReg Name="ExposureTimeRaw_CtrlValueFao"><Address>0x40464</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><PollingTime>5000</PollingTime><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <IntReg Name="ExposureTimeRaw_InqMinFao"><Address>0x40468</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <IntReg Name="ExposureTimeRaw_InqMaxFao"><Address>0x4046c</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <IntReg Name="ExposureTimeRaw_InqIncFao"><Address>0x40470</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>BigEndian</Endianess></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+/// A big-endian register with these `<Bit>`s set, bit 0 being the highest.
+fn be_bits(bits: &[u32]) -> Vec<u8> {
+    be32(bits.iter().fold(0, |word, bit| word | 1 << (31 - bit)))
+}
+
+/// The camera of [`CHAINED_LOCK_XML`]: a raw exposure of 200 in steps of 1,
+/// each `35000 / 1000` us, with the bits of `inquiry` set in the inquiry
+/// register: 0 present, 1 available, 3 locked.
+fn exposure_camera(inquiry: &[u32]) -> MemIo {
+    MemIo::with(&[
+        (0x40440, be_bits(&[1])),
+        (0x40448, be32(35_000)),
+        (0x40460, be_bits(inquiry)),
+        (0x40464, be32(200)),
+        (0x40468, be32(10)),
+        (0x4046c, be32(1000)),
+        (0x40470, be32(1)),
+    ])
+}
+
+/// GA-59. The lock sits two nodes behind the feature: a write is refused, so
+/// the feature is read-only, and still has its value.
+#[test]
+fn a_feature_over_a_locked_node_is_read_only() {
+    let mut nodemap = nodemap(CHAINED_LOCK_XML);
+    let io = exposure_camera(&[0, 1, 3]);
+    for name in [
+        "ExposureTimeAbs",
+        "ExposureTimeAbs_CtrlValueFao",
+        "ExposureTimeRaw",
+    ] {
+        let state = nodemap.feature_state(name, &io).expect(name);
+        assert_eq!(state.access, Some(AccessMode::RO), "{name}");
+        assert!(state.is_implemented && state.is_available, "{name}");
+        assert_ne!(state.value, FeatureValue::None, "{name}");
+        assert_eq!(
+            nodemap.effective_access_mode(name, &io).expect(name),
+            AccessMode::RO,
+            "{name}"
+        );
+    }
+    // The error names the node that is locked and the one that locks it.
+    let err = nodemap
+        .set_float("ExposureTimeAbs", 7000.0, &io)
+        .expect_err("locked");
+    assert!(
+        matches!(&err, GenApiError::Locked { name, locked_by }
+            if name == "ExposureTimeRaw" && locked_by == "ExposureTimeRaw_InqLockedFao"),
+        "{err:?}"
+    );
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+
+    // Not locked: writable, and the write arrives.
+    let io = exposure_camera(&[0, 1]);
+    nodemap.invalidate_all();
+    let state = nodemap.feature_state("ExposureTimeAbs", &io).expect("free");
+    assert_eq!(state.access, Some(AccessMode::RW));
+    assert_eq!(state.value, FeatureValue::Float(7000.0));
+    nodemap
+        .set_float("ExposureTimeAbs", 3500.0, &io)
+        .expect("write");
+    assert_eq!(io.writes(), vec![(0x40464, be32(100))]);
+}
+
+/// A lock behind the feature that cannot be read is taken as locked, as the
+/// feature's own is.
+#[test]
+fn an_unreadable_lock_behind_a_feature_locks_it() {
+    let nodemap = nodemap(
+        r#"<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Level"><pValue>LevelReg</pValue></Integer>
+  <IntReg Name="LevelReg"><pIsLocked>LevelLock</pIsLocked><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <IntReg Name="LevelLock"><Address>0x104</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    let io = MemIo::default();
+    io.unreadable.set(Some(0x104));
+    let state = nodemap.feature_state("Level", &io).expect("state");
+    assert_eq!(state.access, Some(AccessMode::RO));
+    assert_eq!(state.value, FeatureValue::Integer(0));
+    assert!(nodemap.effective_access_mode("Level", &io).is_err());
+}
+
+/// The lock is met before the write starts: a `<pValueCopy>` declared before
+/// the locked `<pValue>` is not written either (§2.8.5 has them written in
+/// document order).
+#[test]
+fn a_locked_value_reaches_no_copy_declared_before_it() {
+    let mut nodemap = nodemap(
+        r#"<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Integer Name="Level"><pValueCopy>Shadow</pValueCopy><pValue>LevelReg</pValue></Integer>
+  <IntReg Name="LevelReg"><pIsLocked>LevelLock</pIsLocked><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <Integer Name="LevelLock"><Value>1</Value></Integer>
+  <IntReg Name="Shadow"><Address>0x108</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#,
+    );
+    let io = MemIo::default();
+    assert!(matches!(
+        nodemap.set_integer("Level", 5, &io),
+        Err(GenApiError::Locked { .. })
+    ));
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+}
+
+/// A save leaves out a feature that could not be restored now, and names the
+/// lock behind it.
+#[test]
+fn a_save_leaves_out_a_feature_over_a_locked_node() {
+    let xml = CHAINED_LOCK_XML.replace(
+        r#"<Float Name="ExposureTimeAbs" NameSpace="Standard">"#,
+        r#"<Float Name="ExposureTimeAbs" NameSpace="Standard"><Streamable>Yes</Streamable>"#,
+    );
+    let mut nodemap = nodemap(&xml);
+    let saved = nodemap.save_configuration(&exposure_camera(&[0, 1, 3]));
+    let omitted: Vec<_> = saved
+        .omitted
+        .iter()
+        .map(|o| (o.feature.as_str(), o.reason.as_str()))
+        .collect();
+    let reason = "locked by ExposureTimeRaw_InqLockedFao";
+    assert_eq!(
+        omitted,
+        [("ExposureTimeRaw", reason), ("ExposureTimeAbs", reason)]
+    );
+}
+
+// ── Predicates of the node an index selects ─────────────────────────────────
+
+/// GA-60. Multiplexers in the form of [`INDEXED_XML`]'s, over registers that
+/// declare predicates. Written for the test: no node an index selects in the
+/// corpus declares one. `0x800` holds the index, `0x804` a predicate bit each.
+const INDEXED_PREDICATES_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <IntReg Name="Selector"><Address>0x800</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>BigEndian</Endianess></IntReg>
+  <MaskedIntReg Name="Present"><Address>0x804</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Bit>0</Bit><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <MaskedIntReg Name="Usable"><Address>0x804</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Bit>1</Bit><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <MaskedIntReg Name="Locked"><Address>0x804</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Bit>2</Bit><Endianess>BigEndian</Endianess></MaskedIntReg>
+  <Integer Name="Front"><pValue>Count</pValue></Integer>
+  <Integer Name="Count">
+    <pIndex>Selector</pIndex>
+    <pValueIndexed Index="0">CountFree</pValueIndexed>
+    <pValueDefault>CountGated</pValueDefault>
+  </Integer>
+  <IntReg Name="CountFree"><Address>0x100</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>BigEndian</Endianess></IntReg>
+  <Integer Name="CountGated"><pValue>CountGatedReg</pValue></Integer>
+  <IntReg Name="CountGatedReg">
+    <pIsImplemented>Present</pIsImplemented><pIsAvailable>Usable</pIsAvailable><pIsLocked>Locked</pIsLocked>
+    <Address>0x104</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>BigEndian</Endianess>
+  </IntReg>
+  <Float Name="Ratio">
+    <pIndex>Selector</pIndex>
+    <pValueIndexed Index="1">RatioGated</pValueIndexed>
+    <pValueDefault>RatioFree</pValueDefault>
+  </Float>
+  <FloatReg Name="RatioFree"><Address>0x200</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>BigEndian</Endianess></FloatReg>
+  <FloatReg Name="RatioGated">
+    <pIsImplemented>Present</pIsImplemented><pIsAvailable>Usable</pIsAvailable><pIsLocked>Locked</pIsLocked>
+    <Address>0x204</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>BigEndian</Endianess>
+  </FloatReg>
+  <Port Name="Device"/>
+</RegisterDescription>"#;
+
+fn write_one(nodemap: &mut NodeMap, name: &str, io: &MemIo) -> Result<(), GenApiError> {
+    match name {
+        "Ratio" => nodemap.set_float(name, 1.0, io),
+        _ => nodemap.set_integer(name, 1, io),
+    }
+}
+
+#[test]
+fn an_indexed_value_is_as_usable_as_the_node_it_selects() {
+    let mut nodemap = nodemap(INDEXED_PREDICATES_XML);
+    let io = MemIo::default();
+    for name in ["Front", "Count", "Ratio"] {
+        // Index 0 selects a register without predicates.
+        io.device_sets(0x800, &be32(0));
+        io.device_sets(0x804, &be32(0));
+        let state = nodemap.feature_state(name, &io).expect(name);
+        assert!(state.is_available, "{name}");
+        assert_eq!(state.access, Some(AccessMode::RW), "{name}");
+
+        // Index 1 selects the other: not there, then not available. The
+        // feature itself stays implemented, as another index may serve it.
+        io.device_sets(0x800, &be32(1));
+        for inquiry in [&[1], &[0]] {
+            io.device_sets(0x804, &be_bits(inquiry));
+            io.reads.borrow_mut().clear();
+            let state = nodemap.feature_state(name, &io).expect(name);
+            assert!(state.is_implemented && !state.is_available, "{name}");
+            assert_eq!(state.access, Some(AccessMode::RO), "{name}");
+            assert_eq!(state.value, FeatureValue::None, "{name}");
+            assert_eq!(io.reads_of(0x800), 1, "{name}: the index is read once");
+            assert_eq!(io.reads_of(0x104) + io.reads_of(0x204), 0, "{name}");
+            assert!(nodemap.is_implemented(name, &io).unwrap(), "{name}");
+            assert!(!nodemap.is_available(name, &io).unwrap(), "{name}");
+            let err = write_one(&mut nodemap, name, &io).expect_err(name);
+            assert!(
+                matches!(&err, GenApiError::Unavailable(n) if n == name),
+                "{err:?}"
+            );
+        }
+
+        // Available but locked.
+        io.device_sets(0x804, &be_bits(&[0, 1, 2]));
+        let state = nodemap.feature_state(name, &io).expect(name);
+        assert!(state.is_available, "{name}");
+        assert_eq!(state.access, Some(AccessMode::RO), "{name}");
+        assert_eq!(
+            nodemap.effective_access_mode(name, &io).unwrap(),
+            AccessMode::RO,
+            "{name}"
+        );
+        let err = write_one(&mut nodemap, name, &io).expect_err(name);
+        assert!(matches!(err, GenApiError::Locked { .. }), "{err:?}");
+        assert!(io.writes().is_empty(), "{:?}", io.writes());
+
+        // Usable.
+        io.device_sets(0x804, &be_bits(&[0, 1]));
+        let state = nodemap.feature_state(name, &io).expect(name);
+        assert_eq!(state.access, Some(AccessMode::RW), "{name}");
+        write_one(&mut nodemap, name, &io).expect(name);
+        assert_eq!(io.writes().len(), 1, "{:?}", io.writes());
+        io.writes.borrow_mut().clear();
+    }
+}
+
+/// An index that cannot be read is no predicate: the value cannot be read, and
+/// that is an error, not an unavailable feature.
+#[test]
+fn an_unreadable_index_is_an_error_not_unavailability() {
+    let mut nodemap = nodemap(INDEXED_PREDICATES_XML);
+    let io = MemIo::default();
+    io.unreadable.set(Some(0x800));
+    assert!(nodemap.feature_state("Count", &io).is_err());
+    assert!(nodemap.is_available("Count", &io).is_err());
+    assert!(nodemap.set_integer("Count", 1, &io).is_err());
+    assert!(io.writes().is_empty(), "{:?}", io.writes());
+}
+
 // ── An enumeration as an index ──────────────────────────────────────────────
 
 /// A selector declared as an `<Enumeration>` indexes both a register address
@@ -1773,6 +2064,69 @@ fn an_entry_value_indexed_by_its_own_enumeration_is_an_error() {
         .get_enum("Mode", &MemIo::default())
         .expect_err("needs its own value");
     assert!(err.to_string().contains("cyclic"), "{err}");
+}
+
+/// Malformed, as no document is: floats and strings that take their value from
+/// each other, directly, through a converter, a formula or an index (GA-61).
+const VALUE_CYCLES_XML: &str = r#"
+<RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Float Name="A"><pValue>B</pValue></Float>
+  <Float Name="B"><pValue>A</pValue></Float>
+  <Float Name="Self"><pValue>Self</pValue></Float>
+  <Float Name="Scaled"><pValue>Scale</pValue></Float>
+  <Converter Name="Scale"><FormulaTo>FROM</FormulaTo><FormulaFrom>TO</FormulaFrom><pValue>Scaled</pValue></Converter>
+  <Float Name="Computed"><pValue>Formula</pValue></Float>
+  <SwissKnife Name="Formula"><pVariable Name="V">Computed</pVariable><Formula>V + 1</Formula></SwissKnife>
+  <Integer Name="Zero"><Value>0</Value></Integer>
+  <Float Name="Indexed"><pIndex>Zero</pIndex><pValueIndexed Index="0">Back</pValueIndexed><ValueDefault>1</ValueDefault></Float>
+  <Float Name="Back"><pValue>Indexed</pValue></Float>
+  <Float Name="Bounded"><Value>0</Value><pMax>A</pMax></Float>
+  <String Name="S"><pValue>T</pValue></String>
+  <String Name="T"><pValue>S</pValue></String>
+  <String Name="Own"><pValue>Own</pValue></String>
+</RegisterDescription>"#;
+
+fn is_cycle(err: &GenApiError) -> bool {
+    matches!(
+        err,
+        GenApiError::ExprEval {
+            source: EvalError::Cycle(_),
+            ..
+        }
+    )
+}
+
+/// Reading or writing one is an error, not a stack overflow, and leaves
+/// nothing behind that fails a later read.
+#[test]
+fn a_float_that_needs_its_own_value_is_an_error() {
+    let mut nodemap = nodemap(VALUE_CYCLES_XML);
+    let io = MemIo::default();
+    for name in [
+        "A", "B", "Self", "Scaled", "Scale", "Computed", "Formula", "Indexed", "Back",
+    ] {
+        let err = nodemap.get_float(name, &io).expect_err(name);
+        assert!(is_cycle(&err), "{name}: {err:?}");
+        let err = nodemap.feature_state(name, &io).expect_err(name);
+        assert!(is_cycle(&err), "{name}: {err:?}");
+    }
+    for name in ["A", "Self", "Scaled", "Scale", "Indexed", "Bounded"] {
+        let err = nodemap.set_float(name, 1.0, &io).expect_err(name);
+        assert!(is_cycle(&err), "{name}: {err:?}");
+    }
+    assert_eq!(nodemap.get_float("Bounded", &io).expect("a constant"), 0.0);
+}
+
+#[test]
+fn a_string_that_needs_its_own_value_is_an_error() {
+    let mut nodemap = nodemap(VALUE_CYCLES_XML);
+    let io = MemIo::default();
+    for name in ["S", "T", "Own"] {
+        let err = nodemap.get_string(name, &io).expect_err(name);
+        assert!(is_cycle(&err), "{name}: {err:?}");
+        let err = nodemap.set_string(name, "x", &io).expect_err(name);
+        assert!(is_cycle(&err), "{name}: {err:?}");
+    }
 }
 
 // ── <pValueCopy> ────────────────────────────────────────────────────────────

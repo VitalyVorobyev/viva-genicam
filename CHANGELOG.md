@@ -10,6 +10,20 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A feature over a locked node reports itself read-only.** A Basler
+  acA1600-20gm's `ExposureTimeAbs` showed `RW` while `ExposureTimeRaw`, which it
+  writes through, was locked and refused the write. A saved configuration
+  leaves such a feature out, as it does one with a lock of its own ([#NNN]).
+- **A feature whose index selects an unavailable or locked node says so.** It
+  reported itself available and `RW`, and the write was refused ([#NNN]).
+- **A `<Float>` or `<String>` whose value depends on itself is an error.**
+  Reading one in a malformed document, or writing such a `<String>`, overflowed
+  the stack and ended the process ([#NNN]).
+
+[#NNN]: https://github.com/VitalyVorobyev/viva-genicam/pull/NNN
+
 ## Releases
 
 | Series | Releases | File |

@@ -140,6 +140,9 @@ predicates the device answers at runtime:
 - `pIsAvailable` — present but not currently applicable.
 - `pIsLocked` — writable in principle, locked right now.
 
+They count on the feature and on every node it takes its value from, through
+`<pValue>` or as the node an index selects now.
+
 `effective_access_mode`, `is_implemented`, `is_available` and
 `available_enum_entries` expose this. Writes go through it: a locked node is
 refused **locally**, with `GenApiError::Locked { name, locked_by }` naming the
@@ -198,7 +201,7 @@ It is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
 | `NodeNotFound(name)` | No such feature in this camera's document |
 | `Type { name, kind, expected }` | Asked for the wrong type — `get_float` on an `Integer` |
 | `Access { name, refused }` | The node's access mode forbids the read or write `refused` names |
-| `Locked { name, locked_by }` | `pIsLocked` is engaged; `locked_by` is the feature to change |
+| `Locked { name, locked_by }` | `pIsLocked` is engaged on `name`, the feature or a node it writes through; `locked_by` is the feature to change |
 | `InvalidText { name, expected, text }` | Text that is not a value of the feature's type |
 | `Range { name, value, violation }` | Value below `Min`, above `Max`, or off `Inc` |
 | `Unavailable(name)` | `pIsImplemented` or `pIsAvailable` says the feature cannot be used now |

@@ -58,8 +58,8 @@ pub struct NodeMap {
     /// `<Cachable>` and `<PollingTime>` resolved per node, the clock polling
     /// is measured against, and what changed when (ADR-0029).
     refresh: refresh::Refresh,
-    /// The integer references being read now, outermost first; see
-    /// [`NodeMap::get_referenced_integer`].
+    /// The nodes being read now because another takes its value from them,
+    /// outermost first; see [`NodeMap::follow`].
     following: RefCell<Vec<String>>,
 }
 
@@ -234,6 +234,19 @@ struct FromFormula<'a> {
     mode: EvalMode,
 }
 
+/// Add `name` to `stack`, the nodes a write is passing through; meeting one of
+/// them again is a cycle. The stack is not unwound on an error, which ends the
+/// whole write.
+fn enter_write(name: &str, stack: &mut HashSet<String>) -> Result<(), GenApiError> {
+    if stack.insert(name.to_string()) {
+        return Ok(());
+    }
+    Err(GenApiError::eval(
+        name,
+        SkEvalError::Cycle(name.to_string()),
+    ))
+}
+
 fn ensure_writable(access: &AccessMode, name: &str) -> Result<(), GenApiError> {
     if matches!(access, AccessMode::RO) {
         return Err(GenApiError::access(name, AccessDirection::Write));
@@ -390,14 +403,6 @@ impl NodeMap {
         })
     }
 
-    /// [`NodeMap::is_write_only`] along the path `name` reads through now.
-    fn write_only_now(&self, name: &str, io: &dyn RegisterIo) -> Result<bool, GenApiError> {
-        Ok(self
-            .value_path_now(name, io)?
-            .into_iter()
-            .any(|link| self.declares_write_only(link)))
-    }
-
     /// `name`'s [`NodeMap::value_chain`], continued through the node an
     /// indexed node at its end selects now, and that node's chain, and so on:
     /// the nodes a read or write of `name` passes through now, each once.
@@ -406,19 +411,34 @@ impl NodeMap {
         name: &'a str,
         io: &dyn RegisterIo,
     ) -> Result<Vec<&'a str>, GenApiError> {
+        let path = self.value_path_while(name, io, |_| Ok(true))?;
+        Ok(path.unwrap_or_default())
+    }
+
+    /// [`NodeMap::value_path_now`], or `None` from the first node on it that
+    /// `usable` refuses: no index behind that node is read.
+    fn value_path_while<'a>(
+        &'a self,
+        name: &'a str,
+        io: &dyn RegisterIo,
+        usable: impl Fn(&'a str) -> Result<bool, GenApiError>,
+    ) -> Result<Option<Vec<&'a str>>, GenApiError> {
         let mut path: Vec<&'a str> = Vec::new();
         let mut current = name;
         loop {
             for link in self.value_chain(current) {
                 if path.contains(&link) {
-                    return Ok(path);
+                    return Ok(Some(path));
+                }
+                if !usable(link)? {
+                    return Ok(None);
                 }
                 path.push(link);
             }
             let last = path.last().copied().unwrap_or(current);
             match self.indexed_target(last, io)? {
                 Some(next) if !path.contains(&next) => current = next,
-                _ => return Ok(path),
+                _ => return Ok(Some(path)),
             }
         }
     }
@@ -722,23 +742,34 @@ impl NodeMap {
     /// way. [`NodeMap::get_integer`] on the enumeration itself stays a type
     /// error.
     fn get_referenced_integer(&self, name: &str, io: &dyn RegisterIo) -> Result<i64, GenApiError> {
-        {
-            // One met again on the way needs its own value: malformed XML,
-            // refused here instead of recursing without end. A write is
-            // guarded by `write_in_order`.
-            let mut following = self.following.borrow_mut();
-            if following.iter().any(|reference| reference == name) {
-                return Err(GenApiError::eval(
-                    name,
-                    SkEvalError::Cycle(name.to_string()),
-                ));
-            }
-            following.push(name.to_string());
-        }
-        let value = match self.nodes.get(name) {
+        self.follow(name, || match self.nodes.get(name) {
             Some(Node::Enum(_)) => self.get_enum_numeric(name, io),
             _ => self.get_integer(name, io),
-        };
+        })
+    }
+
+    /// Read `name`, which another node takes its value, index, address or
+    /// length from, with `read`.
+    ///
+    /// Every read that goes from one node to the next passes here, except those
+    /// of a formula's variables and a limit's pointer, which carry a stack of
+    /// their own ([`NodeMap::resolve_value`]). A node met again
+    /// on the way needs its own value: malformed XML, refused with
+    /// [`SkEvalError::Cycle`] instead of recursing without end. A write is
+    /// guarded by [`enter_write`].
+    fn follow<T>(
+        &self,
+        name: &str,
+        read: impl FnOnce() -> Result<T, GenApiError>,
+    ) -> Result<T, GenApiError> {
+        if self.following.borrow().iter().any(|node| node == name) {
+            return Err(GenApiError::eval(
+                name,
+                SkEvalError::Cycle(name.to_string()),
+            ));
+        }
+        self.following.borrow_mut().push(name.to_string());
+        let value = read();
         self.following.borrow_mut().pop();
         value
     }
@@ -788,9 +819,7 @@ impl NodeMap {
     /// `<pValue>`, its register, or the value it holds.
     ///
     /// Every write of a node that can lead to another passes here, after the
-    /// node's own checks. `stack` holds the nodes the write is passing
-    /// through; meeting one of them again is a cycle. It is not unwound on an
-    /// error, which ends the whole write.
+    /// node's own checks; a string has no copies and enters `stack` itself.
     fn write_in_order(
         &mut self,
         name: &str,
@@ -799,12 +828,7 @@ impl NodeMap {
         stack: &mut HashSet<String>,
         own: impl FnOnce(&mut Self, &mut HashSet<String>) -> Result<(), GenApiError>,
     ) -> Result<(), GenApiError> {
-        if !stack.insert(name.to_string()) {
-            return Err(GenApiError::eval(
-                name,
-                SkEvalError::Cycle(name.to_string()),
-            ));
-        }
+        enter_write(name, stack)?;
         let (copies, before) = self
             .nodes
             .get(name)
@@ -995,12 +1019,13 @@ impl NodeMap {
             return Ok(node.floating.borrow().unwrap_or(start));
         }
         if let Some(ref pv) = node.pvalue {
-            let pv = pv.clone();
-            return self.get_float(&pv, io);
+            return self.follow(pv, || self.get_float(pv, io));
         }
         if let Some(indexed) = &node.indexed {
             return match self.indexed_value(name, indexed, io)? {
-                (_, IndexedSrc::FromNode(target)) => self.get_float(target, io),
+                (_, IndexedSrc::FromNode(target)) => {
+                    self.follow(target, || self.get_float(target, io))
+                }
                 (slot, IndexedSrc::Literal(start)) => Ok(indexed
                     .written
                     .borrow()
@@ -1354,8 +1379,11 @@ impl NodeMap {
     /// Absent `pIsImplemented` defaults to `true` (matching the GenICam spec:
     /// an undeclared predicate means "always implemented"). A feature that
     /// takes its value through `<pValue>` is implemented only if every node
-    /// along that chain is. Evaluation errors propagate to the caller so bad
-    /// XML is visible rather than silently reported as implemented.
+    /// along that chain is. One whose index selects a node that is not
+    /// implemented stays implemented, as another index may select one that
+    /// is; it is not available now ([`NodeMap::is_available`]). Evaluation
+    /// errors propagate to the caller so bad XML is visible rather than
+    /// silently reported as implemented.
     pub fn is_implemented(&self, name: &str, io: &dyn RegisterIo) -> Result<bool, GenApiError> {
         self.predicate_refs(name)?;
         for link in self.value_chain(name) {
@@ -1375,36 +1403,52 @@ impl NodeMap {
     ///
     /// Returns `false` when the feature is not implemented or when
     /// `pIsAvailable` evaluates to zero, on the feature or on any node it
-    /// takes its value from through `<pValue>`: a feature over a register
-    /// the device reports unavailable is unavailable, as in GenApi, where a
-    /// node's access combines with that of the node it delegates to.
+    /// takes its value from now — through `<pValue>`, or as the node its
+    /// index selects, which must be implemented too: a feature over a
+    /// register the device reports unavailable is unavailable, as in GenApi,
+    /// where a node's access combines with that of the node it delegates to.
     pub fn is_available(&self, name: &str, io: &dyn RegisterIo) -> Result<bool, GenApiError> {
-        if !self.is_implemented(name, io)? {
-            return Ok(false);
-        }
-        self.own_availability(name, io)
+        Ok(self.is_implemented(name, io)? && self.available_path(name, io, Err)?.is_some())
     }
 
-    /// Refuse a write the device's current state does not permit.
+    /// The nodes a read or write of `name` passes through now, or `None` when
+    /// one of them is not available: what [`NodeMap::is_available`] adds to
+    /// [`NodeMap::is_implemented`], which is not evaluated again here.
     ///
-    /// The static `<AccessMode>` is only half the picture, and for a great
-    /// many real nodes it is the less informative half: FLIR's `ExposureTime`
-    /// declares no `<AccessMode>` at all — so it defaults to `RW` — and puts
-    /// the entire restriction in `<pIsLocked>ExposureTime_Lck</pIsLocked>`, a
-    /// device register. Checking only the static mode meant we sent writes the
-    /// camera's own description said were not allowed, and the device answered
-    /// `ACCESS_DENIED` (issue #45).
-    ///
-    /// Deliberately *not* routed through [`NodeMap::effective_access_mode`]:
-    /// that function collapses "unavailable" into `RO` because it serves a UI
-    /// that has a separate availability flag. Here the distinction is the
-    /// whole value of the error, so the two conditions are checked separately.
-    ///
-    /// Reads keep the static [`AccessMode::WO`] check only. Evaluating
-    /// predicates on every `get` would add device round-trips to the hottest
-    /// path in the library for a check the subsequent read reports anyway; a
-    /// refused write, by contrast, is worth one predicate evaluation to turn a
-    /// wire error into a named local one. See backlog GA-06.
+    /// The path carries the rest of the feature's state —
+    /// [`NodeMap::access_on`], [`NodeMap::lock_on`] — so that a query reads
+    /// an index once. `unread` decides what a predicate that cannot be read
+    /// counts as; an error returned here otherwise is that of an index.
+    pub(crate) fn available_path<'a>(
+        &'a self,
+        name: &'a str,
+        io: &dyn RegisterIo,
+        unread: impl Fn(GenApiError) -> Result<bool, GenApiError>,
+    ) -> Result<Option<Vec<&'a str>>, GenApiError> {
+        let own = self.value_chain(name);
+        self.value_path_while(name, io, |link| {
+            let Some(node) = self.nodes.get(link) else {
+                return Ok(true);
+            };
+            let refs = node.predicates();
+            let implemented = (!own.contains(&link))
+                .then_some(refs.p_is_implemented.as_deref())
+                .flatten();
+            for provider in implemented
+                .into_iter()
+                .chain(refs.p_is_available.as_deref())
+            {
+                if !self
+                    .eval_predicate_ref(link, provider, io)
+                    .or_else(&unread)?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
     /// The `<ImposedAccessMode>` `name` declares, a ceiling on its own
     /// `<AccessMode>` (backlog GA-23).
     fn imposed_access(&self, name: &str) -> Option<AccessMode> {
@@ -1436,29 +1480,55 @@ impl NodeMap {
         Ok(())
     }
 
-    fn ensure_writable_now(
-        &self,
-        name: &str,
+    /// Refuse a write the device's current state does not permit.
+    ///
+    /// The static `<AccessMode>` is only half the picture, and for a great
+    /// many real nodes it is the less informative half: FLIR's `ExposureTime`
+    /// declares no `<AccessMode>` at all — so it defaults to `RW` — and puts
+    /// the entire restriction in `<pIsLocked>ExposureTime_Lck</pIsLocked>`, a
+    /// device register. Checking only the static mode meant we sent writes the
+    /// camera's own description said were not allowed, and the device answered
+    /// `ACCESS_DENIED` (issue #45).
+    ///
+    /// Deliberately *not* routed through [`NodeMap::effective_access_mode`]:
+    /// that function collapses "unavailable" into `RO` because it serves a UI
+    /// that has a separate availability flag. Here the distinction is the
+    /// whole value of the error, so the two conditions are checked separately.
+    ///
+    /// Availability and locks are those of every node the write passes
+    /// through, as a feature's state reports them, so that a refused write
+    /// ends before its first `<pValueCopy>`. The error names the node that
+    /// declares the lock. Returns that path.
+    ///
+    /// Reads keep the static [`AccessMode::WO`] check only. Evaluating
+    /// predicates on every `get` would add device round-trips to the hottest
+    /// path in the library for a check the subsequent read reports anyway; a
+    /// refused write, by contrast, is worth one predicate evaluation to turn a
+    /// wire error into a named local one. See backlog GA-06.
+    fn ensure_writable_now<'a>(
+        &'a self,
+        name: &'a str,
         access: &AccessMode,
         io: &dyn RegisterIo,
-    ) -> Result<(), GenApiError> {
+    ) -> Result<Vec<&'a str>, GenApiError> {
         ensure_writable(access, name)?;
         if self.imposed_access(name) == Some(AccessMode::RO) {
             return Err(GenApiError::access(name, AccessDirection::Write));
         }
-        if !self.is_available(name, io)? {
-            return Err(GenApiError::Unavailable(name.to_string()));
+        let unavailable = || GenApiError::Unavailable(name.to_string());
+        if !self.is_implemented(name, io)? {
+            return Err(unavailable());
         }
-        let prefs = self.predicate_refs(name)?;
-        if let Some(provider) = &prefs.p_is_locked
-            && self.eval_predicate_ref(name, provider, io)?
-        {
+        let path = self
+            .available_path(name, io, Err)?
+            .ok_or_else(unavailable)?;
+        if let Some((node, provider)) = self.lock_on(&path, io)? {
             return Err(GenApiError::Locked {
-                name: name.to_string(),
+                name: node.to_string(),
                 locked_by: provider.to_string(),
             });
         }
-        Ok(())
+        Ok(path)
     }
 
     /// The access mode `name` declares, before availability and locks.
@@ -1528,8 +1598,9 @@ impl NodeMap {
     ///   function returns `AccessMode::RO` — we cannot report "NA" without
     ///   introducing a new variant, and Studio's wire protocol carries the
     ///   availability flag separately.
-    /// - If `pIsLocked` evaluates truthy, `RW` downgrades to `RO`; `RO` and
-    ///   `WO` are unaffected.
+    /// - If `pIsLocked` evaluates truthy, on the feature or on any node it
+    ///   takes its value from now, `RW` downgrades to `RO`; `RO` and `WO` are
+    ///   unaffected.
     /// - Otherwise the statically declared access mode applies.
     pub fn effective_access_mode(
         &self,
@@ -1539,44 +1610,48 @@ impl NodeMap {
         if !self.nodes.contains_key(name) {
             return Err(GenApiError::NodeNotFound(name.to_string()));
         }
-        if !self.is_available(name, io)? {
+        if !self.is_implemented(name, io)? {
             return Ok(AccessMode::RO);
         }
-        let base = self.access_now(name, io)?.unwrap_or(AccessMode::RO);
-        let prefs = self.predicate_refs(name)?;
-        if let Some(provider) = &prefs.p_is_locked
-            && self.eval_predicate_ref(name, provider, io)?
-        {
-            return Ok(match base {
-                AccessMode::RW => AccessMode::RO,
-                other => other,
-            });
+        let Some(path) = self.available_path(name, io, Err)? else {
+            return Ok(AccessMode::RO);
+        };
+        let access = self.access_on(name, &path).unwrap_or(AccessMode::RO);
+        if access == AccessMode::RW && self.lock_on(&path, io)?.is_some() {
+            return Ok(AccessMode::RO);
         }
-        Ok(base)
+        Ok(access)
     }
 
-    /// [`NodeMap::declared_access_mode`] of `name`, combined with that of the
-    /// node an indexed node at the end of its `<pValue>` chain reads through
-    /// now, and so on along the nodes it selects: an indexed value is as
-    /// writable as the node its index selects, as a `<pValue>` is (GenICam
-    /// Standard v2.1.1 §2.8.5).
-    pub(crate) fn access_now(
-        &self,
-        name: &str,
+    /// [`NodeMap::declared_access_mode`] of `name`, combined with that of each
+    /// node an index selects on `path`, the nodes `name` passes through now:
+    /// an indexed value is as writable as the node its index selects, as a
+    /// `<pValue>` is (GenICam Standard v2.1.1 §2.8.5).
+    pub(crate) fn access_on(&self, name: &str, path: &[&str]) -> Option<AccessMode> {
+        path.iter()
+            .skip(self.value_chain(name).len())
+            .fold(self.declared_access_mode(name), |mode, link| {
+                combine_access(mode, self.declared_access_mode(link))
+            })
+    }
+
+    /// The first node on `path` whose `<pIsLocked>` reports it locked now, and
+    /// the provider that says so. A feature is locked when any node it passes
+    /// through is: the write would be refused there.
+    pub(crate) fn lock_on<'a>(
+        &'a self,
+        path: &[&'a str],
         io: &dyn RegisterIo,
-    ) -> Result<Option<AccessMode>, GenApiError> {
-        let mut mode = self.declared_access_mode(name);
-        let mut seen = HashSet::new();
-        let mut current = name;
-        while seen.insert(current) {
-            let last = self.value_chain(current).last().copied().unwrap_or(current);
-            let Some(next) = self.indexed_target(last, io)? else {
-                break;
-            };
-            mode = combine_access(mode, self.declared_access_mode(next));
-            current = next;
+    ) -> Result<Option<(&'a str, &'a str)>, GenApiError> {
+        for link in path {
+            if let Some(node) = self.nodes.get(*link)
+                && let Some(provider) = &node.predicates().p_is_locked
+                && self.eval_predicate_ref(link, provider, io)?
+            {
+                return Ok(Some((link, provider)));
+            }
         }
-        Ok(mode)
+        Ok(None)
     }
 
     /// The node `name`, when it is an indexed `<Integer>` or `<Float>`, reads
@@ -1650,44 +1725,6 @@ impl NodeMap {
             }
         }
         Ok(unique_in_order(out))
-    }
-
-    /// `name`'s `<pIsAvailable>`, and that of each node it takes its value
-    /// from through `<pValue>`, without any `<pIsImplemented>`: `true` when
-    /// none declares one.
-    pub(crate) fn own_availability(
-        &self,
-        name: &str,
-        io: &dyn RegisterIo,
-    ) -> Result<bool, GenApiError> {
-        self.predicate_refs(name)?;
-        for link in self.value_chain(name) {
-            let Some(node) = self.nodes.get(link) else {
-                continue;
-            };
-            if let Some(provider) = &node.predicates().p_is_available
-                && !self.eval_predicate_ref(link, provider, io)?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// The provider of `name`'s `<pIsLocked>`, when it reports the feature
-    /// locked now; `None` when it is not locked or declares no lock.
-    pub(crate) fn locked_by(
-        &self,
-        name: &str,
-        io: &dyn RegisterIo,
-    ) -> Result<Option<String>, GenApiError> {
-        let prefs = self.predicate_refs(name)?;
-        match &prefs.p_is_locked {
-            Some(provider) if self.eval_predicate_ref(name, provider, io)? => {
-                Ok(Some(provider.clone()))
-            }
-            _ => Ok(None),
-        }
     }
 
     fn predicate_refs(&self, name: &str) -> Result<&PredicateRefs, GenApiError> {
@@ -1862,15 +1899,15 @@ impl NodeMap {
     /// it: poll [`NodeMap::is_done`] for completion.
     pub fn exec_command(&mut self, name: &str, io: &dyn RegisterIo) -> Result<(), GenApiError> {
         self.get_command_node(name)?;
-        self.ensure_writable_now(name, &AccessMode::RW, io)?;
+        // "If the command is write only no polling takes place" (§2.8.8):
+        // decided on the nodes behind the command this execution writes.
+        let path = self.ensure_writable_now(name, &AccessMode::RW, io)?;
+        let polls = self.imposed_access(name) != Some(AccessMode::WO)
+            && !path[1..].iter().any(|link| self.declares_write_only(link));
         let node = self.get_command_node(name)?;
         let value = self.command_value(node, io)?;
 
         if let Some(pv) = node.pvalue.clone() {
-            // "If the command is write only no polling takes place" (§2.8.8):
-            // decided on the register this execution writes.
-            let polls = self.imposed_access(name) != Some(AccessMode::WO)
-                && !self.write_only_now(&pv, io)?;
             debug!(node = %name, value, "execute command via pValue");
             self.write_referenced_integer(&pv, value, io, &mut HashSet::new())?;
             self.note_command(name, polls);
@@ -3076,7 +3113,7 @@ impl NodeMap {
         let node = self.get_string_node(name)?;
         self.ensure_readable_now(&node.access, name)?;
         if let Some(ref pv) = node.pvalue {
-            return self.get_string(pv, io);
+            return self.follow(pv, || self.get_string(pv, io));
         }
         let Some(ref addressing) = node.addressing else {
             return match (node.floating.borrow().clone(), &node.value) {
@@ -3112,11 +3149,22 @@ impl NodeMap {
         value: &str,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
+        self.write_string(name, value, io, &mut HashSet::new())
+    }
+
+    fn write_string(
+        &mut self,
+        name: &str,
+        value: &str,
+        io: &dyn RegisterIo,
+        stack: &mut HashSet<String>,
+    ) -> Result<(), GenApiError> {
         let node = self.get_string_node(name)?;
         self.ensure_writable_now(name, &node.access, io)?;
+        enter_write(name, stack)?;
         if let Some(ref pv) = node.pvalue {
             let pv = pv.clone();
-            self.set_string(&pv, value, io)?;
+            self.write_string(&pv, value, io, stack)?;
             self.invalidate_dependents(name);
             return Ok(());
         }

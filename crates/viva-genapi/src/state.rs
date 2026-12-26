@@ -30,8 +30,9 @@ pub struct FeatureState {
     /// The current value, or [`FeatureValue::None`] for a feature that has
     /// none to read.
     pub value: FeatureValue,
-    /// What the feature permits now: the declared mode along its `<pValue>`
-    /// chain, made `RO` by a lock or by being unavailable.
+    /// What the feature permits now: the declared mode along the nodes it
+    /// takes its value from, made `RO` by a lock on any of them or by being
+    /// unavailable.
     ///
     /// `None` means neither reading nor writing is possible, or the node has
     /// no access mode at all, as a category does.
@@ -144,36 +145,38 @@ impl NodeMap {
             warn!(%name, error = %e, "pIsImplemented could not be read: not implemented");
             false
         });
-        let is_available = is_implemented
-            && self.own_availability(name, io).unwrap_or_else(|e| {
-                warn!(%name, error = %e, "pIsAvailable could not be read: not available");
-                false
-            });
-        let declared = self.declared_access_mode(name);
-        let access = match declared {
+        // The nodes a read or write of the feature passes through now, when
+        // it is available.
+        let path = if is_implemented {
+            let unread = |e| {
+                warn!(%name, error = %e, "an availability predicate could not be read: not available");
+                Ok(false)
+            };
+            self.available_path(name, io, unread).unwrap_or_else(|e| {
+                // No predicate but an index: reading the value reports it.
+                warn!(%name, error = %e, "the node its index selects could not be read");
+                Some(self.value_chain(name))
+            })
+        } else {
+            None
+        };
+        let is_available = path.is_some();
+        let access = match (self.declared_access_mode(name), &path) {
             // A node with no access at all, as a category, stays without one.
-            None => None,
+            (None, _) => None,
             // Unavailable: nothing can be written now.
-            Some(_) if !is_available => Some(AccessMode::RO),
-            Some(_) => {
-                let base = match self.access_now(name, io) {
-                    Ok(mode) => mode.unwrap_or(AccessMode::RO),
-                    Err(e) => {
-                        warn!(%name, error = %e, "the access of the selected value could not be read");
-                        declared.unwrap_or(AccessMode::RO)
-                    }
-                };
-                let locked = self.locked_by(name, io).map_or_else(
-                    |e| {
-                        warn!(%name, error = %e, "pIsLocked could not be read: locked");
-                        true
-                    },
-                    |provider| provider.is_some(),
-                );
-                Some(match base {
-                    AccessMode::RW if locked => AccessMode::RO,
-                    other => other,
-                })
+            (Some(_), None) => Some(AccessMode::RO),
+            (Some(_), Some(path)) => {
+                let access = self.access_on(name, path).unwrap_or(AccessMode::RO);
+                let locked = access == AccessMode::RW
+                    && self.lock_on(path, io).map_or_else(
+                        |e| {
+                            warn!(%name, error = %e, "pIsLocked could not be read: locked");
+                            true
+                        },
+                        |lock| lock.is_some(),
+                    );
+                Some(if locked { AccessMode::RO } else { access })
             }
         };
 

@@ -12,6 +12,11 @@ release opens with what to read before upgrading.
 
 ### Fixed
 
+- **A float over an integer with an increment goes to the nearest step.** A
+  Basler acA4024-8gm refused an `ExposureTimeAbs` of 1000 us, as the
+  `ExposureTimeRaw` it writes through takes 35 us and every 35 us more. It is
+  now set to 1015 us, as by pylon. A write to the integer itself still has to
+  be on a step ([#PR]).
 - **A feature over a locked node reports itself read-only.** A Basler
   acA1600-20gm's `ExposureTimeAbs` showed `RW` while `ExposureTimeRaw`, which it
   writes through, was locked and refused the write. A saved configuration

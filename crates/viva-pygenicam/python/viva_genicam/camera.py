@@ -543,6 +543,9 @@ class Camera:
         deliver_incomplete: bool = False,
         monitor: bool = False,
         probe: bool = True,
+        resend_budget: Optional[float] = None,
+        resend_max_requests: Optional[int] = None,
+        resend_retry_ms: Optional[float] = None,
     ) -> FrameStream:
         """Open a frame stream (context-manager yielding ``Frame`` objects).
 
@@ -568,6 +571,13 @@ class Camera:
         (``GevSCPD``, converted to its timestamp ticks); by default the camera's
         own value is left alone. ``resend=False`` never asks the camera to send
         lost packets again; by default it is asked when it supports resend.
+        Three limits decide when a frame with missing packets is given up:
+        ``resend_budget`` is the largest share of its packets that may be asked
+        for again, retries included, from 0 to 1 (default 0.25);
+        ``resend_max_requests`` is how often one packet is asked for (default
+        3), and ``resend_retry_ms`` the time between two requests for it
+        (default 20). Raise them where several cameras share a link that they
+        overload for a moment: see "Packet resend" in the book.
 
         ``deliver_incomplete=True`` also hands out frames that lost packets,
         their ``status`` saying how; by default only complete frames come out.
@@ -592,6 +602,9 @@ class Camera:
             deliver_incomplete,
             monitor,
             probe,
+            resend_budget,
+            resend_max_requests,
+            resend_retry_ms,
         )
         return FrameStream(native, self, controls=not monitor)
 

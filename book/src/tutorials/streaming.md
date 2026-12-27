@@ -394,9 +394,22 @@ the stream needs nothing more.
 | | CLI | Rust | Python |
 |---|---|---|---|
 | Turn it off | `--no-resend` | `StreamOptions::resend(ResendPolicy::Off)` | `resend=False` |
+| Share of a frame that may be asked for, from 0 to 1 | | `FrameStream::set_resend_budget(1.0)` | `resend_budget=1.0` |
+| Requests for one packet | | `FrameStream::set_resend_max_requests(10)` | `resend_max_requests=10` |
+| Time between them | | `FrameStream::set_resend_retry_interval(Duration::from_millis(40))` | `resend_retry_ms=40` |
 
-`FrameStream::set_resend_delay`, `set_resend_retry_interval`,
-`set_resend_max_requests` and `set_resend_budget` change the numbers above.
+`FrameStream::set_resend_delay` changes how old a gap must be before the first
+request, in Rust only.
+
+**Several cameras on one link.** If they all send at the same moment and faster
+than the link carries, a switch drops many packets of every frame at once, and
+the defaults give most of these frames up: a quarter of a 640x480 frame of 16
+bits is 18 packets of 9000 bytes. `resend_budget_spent` counts the frames that
+reached this limit. The camera still has their packets, so raise the three limits
+above. Four cameras that sent a frame of 2048x1536 at once, at 128% of a 1 Gb/s
+link, lost 156 of 160 frames with the defaults and 16 with those values. A
+frame then arrives later, by up to the time of all its requests.
+
 A multicast stream never asks, nor does one built with
 `FrameStream::from_socket` on a camera another application controls; only
 the controlling application should.

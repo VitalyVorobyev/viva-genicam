@@ -223,6 +223,9 @@ pub(crate) struct GigeStreamRequest {
     pub deliver_incomplete: bool,
     pub monitor: bool,
     pub probe: bool,
+    pub resend_budget: Option<f64>,
+    pub resend_max_requests: Option<u32>,
+    pub resend_retry_ms: Option<f64>,
 }
 
 pub(crate) fn build_gige_stream(
@@ -241,6 +244,9 @@ pub(crate) fn build_gige_stream(
         deliver_incomplete,
         monitor,
         probe,
+        resend_budget,
+        resend_max_requests,
+        resend_retry_ms,
     } = request;
     if auto_packet_size && packet_size.is_some() {
         return Err(parse_error(
@@ -259,6 +265,20 @@ pub(crate) fn build_gige_stream(
              pass no packet size, multicast group, port or packet delay with monitor=True",
         ));
     }
+    if resend_budget.is_some_and(|share| !(0.0..=1.0).contains(&share)) {
+        return Err(parse_error(
+            "resend_budget is a share of a frame's packets: pass a number from 0 to 1",
+        ));
+    }
+    if resend_max_requests == Some(0) {
+        return Err(parse_error(
+            "resend_max_requests must be at least 1; resend=False asks for nothing",
+        ));
+    }
+    let resend_retry = resend_retry_ms
+        .map(|ms| std::time::Duration::try_from_secs_f64(ms / 1000.0))
+        .transpose()
+        .map_err(|e| parse_error(format!("resend_retry_ms: {e}")))?;
 
     let frame_stream = py.detach(|| {
         let mut guard = lock_open(&camera)?;
@@ -293,6 +313,15 @@ pub(crate) fn build_gige_stream(
         options = options.probe(probe);
         let mut stream = cam.open_stream(options).into_py_err()?;
         stream.set_deliver_incomplete(deliver_incomplete);
+        if let Some(share) = resend_budget {
+            stream.set_resend_budget(share);
+        }
+        if let Some(requests) = resend_max_requests {
+            stream.set_resend_max_requests(requests);
+        }
+        if let Some(interval) = resend_retry {
+            stream.set_resend_retry_interval(interval);
+        }
         Ok::<_, PyErr>(stream)
     })?;
     Ok(PyFrameStream::gige(frame_stream))

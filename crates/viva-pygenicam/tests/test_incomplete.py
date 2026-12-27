@@ -6,6 +6,8 @@ only close incomplete — by the fake's doing, not the receiver's.
 
 from __future__ import annotations
 
+import pytest
+
 import viva_genicam as vg
 from viva_genicam.testing import FakeGigeCamera
 
@@ -47,3 +49,40 @@ def test_an_incomplete_frame_is_counted_but_not_delivered_by_default():
     assert DROPPED_BLOCK not in [f.block_id for f in got]
     assert stats.frames_incomplete == 1
     assert stats.frames_lost >= 1
+
+
+@pytest.mark.parametrize(("budget", "whole"), [({}, False), ({"resend_budget": 1.0}, True)])
+def test_a_frame_that_lost_more_than_a_quarter_needs_a_larger_budget(budget, whole):
+    """The fake's 640x480 frame is 210 packets of 1500 bytes. Sixty lost in a
+    row are more than the quarter that is asked for again by default; this
+    fake sends them again when asked."""
+    burst = [(DROPPED_BLOCK, packet) for packet in range(100, 160)]
+    with FakeGigeCamera(fps=20, drop_packets=burst) as fake:
+        cam = vg.connect_gige(fake.device_info())
+        with cam.stream(packet_size=1500, deliver_incomplete=True, **budget) as frames:
+            got = [frames.next_frame(timeout_ms=5000) for _ in range(3)]
+            stats = frames.stats()
+        cam.close()
+    frame = next(f for f in got if f.block_id == DROPPED_BLOCK)
+    assert frame.is_complete is whole
+    assert stats.resend_recovered == (60 if whole else 0)
+    assert stats.resend_budget_spent == (0 if whole else 1)
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "says"),
+    [
+        ("resend_budget", -0.1, "from 0 to 1"),
+        ("resend_budget", 1.1, "from 0 to 1"),
+        ("resend_budget", float("nan"), "from 0 to 1"),
+        ("resend_max_requests", 0, "at least 1"),
+        ("resend_retry_ms", -1.0, "resend_retry_ms"),
+        ("resend_retry_ms", float("inf"), "resend_retry_ms"),
+    ],
+)
+def test_a_resend_limit_outside_its_range_is_refused(option, value, says):
+    with FakeGigeCamera() as fake:
+        cam = vg.connect_gige(fake.device_info())
+        with pytest.raises(vg.ParseError, match=says):
+            cam.stream(packet_size=1500, **{option: value})
+        cam.close()

@@ -10,6 +10,13 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Added
+
+- **Python: the limits on asking for lost packets.** `stream()` takes
+  `resend_budget`, `resend_max_requests` and `resend_retry_ms`, which only Rust
+  could set. With larger ones, frames survive a moment in which several cameras
+  overload one link. The defaults are unchanged ([#PR]).
+
 ### Fixed
 
 - **A feature over a locked node reports itself read-only.** A Basler

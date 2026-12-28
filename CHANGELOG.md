@@ -10,6 +10,12 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Changed
+
+- **`Mono10p` and `Mono12p` images, and their Bayer counterparts, unpack two to
+  six times faster.** A 2048 × 1536 image in `Mono12p` takes 2 ms instead of 7
+  ([#276]).
+
 ### Fixed
 
 - **A float over an integer with an increment goes to the nearest step.** A
@@ -39,6 +45,7 @@ release opens with what to read before upgrading.
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
 [#273]: https://github.com/VitalyVorobyev/viva-genicam/pull/273
 [#274]: https://github.com/VitalyVorobyev/viva-genicam/pull/274
+[#276]: https://github.com/VitalyVorobyev/viva-genicam/pull/276
 
 ## Releases
 

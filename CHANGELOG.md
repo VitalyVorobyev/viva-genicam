@@ -19,6 +19,10 @@ release opens with what to read before upgrading.
 
 ### Fixed
 
+- **The default block timeout no longer cuts short the requests for lost
+  packets.** A frame closed 100 ms after its last packet, so of ten requests 40 ms
+  apart only three were made. With the default limits nothing changes, and a
+  timeout set with `FrameStream::set_block_timeout` holds as before ([#PR]).
 - **A feature over a locked node reports itself read-only.** A Basler
   acA1600-20gm's `ExposureTimeAbs` showed `RW` while `ExposureTimeRaw`, which it
   writes through, was locked and refused the write. A saved configuration

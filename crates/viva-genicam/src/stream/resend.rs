@@ -93,6 +93,14 @@ impl Gap {
     fn contains(&self, id: u32) -> bool {
         self.first <= id && id <= self.last
     }
+
+    /// Whether its packets may still come: a request for them has time left to
+    /// be answered, or another is to follow. None follows once the block's
+    /// budget is `spent`.
+    fn may_be_filled(&self, now: Instant, spent: bool) -> bool {
+        let awaited = self.requests > 0 && now < self.due;
+        awaited || !(spent || self.exhausted)
+    }
 }
 
 /// Requests for one block, as its packets arrive.
@@ -155,13 +163,18 @@ impl ResendState {
             .any(|gap| gap.contains(id) && gap.requests > 0)
     }
 
-    /// Whether packet `id` is missing and may still come: a request for it has
-    /// time left to be answered, or another is to follow.
+    /// Whether packet `id` is missing and may still come.
     pub(super) fn may_bring(&self, id: u32, now: Instant) -> bool {
-        self.gaps.iter().any(|gap| {
-            let awaited = gap.requests > 0 && now < gap.due;
-            gap.contains(id) && (awaited || !(self.spent || gap.exhausted))
-        })
+        self.gaps
+            .iter()
+            .any(|gap| gap.contains(id) && gap.may_be_filled(now, self.spent))
+    }
+
+    /// Whether any missing packet may still come.
+    pub(super) fn may_bring_more(&self, now: Instant) -> bool {
+        self.gaps
+            .iter()
+            .any(|gap| gap.may_be_filled(now, self.spent))
     }
 
     /// Remove just this missing id, preserving retry history on either side.

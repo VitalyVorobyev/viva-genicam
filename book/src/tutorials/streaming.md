@@ -361,7 +361,11 @@ so `resend_recovered` is the early warning that the network drops packets.
 A block closes as incomplete when nothing has arrived for it for the **block
 timeout**, 100 ms by default, counted from its *last* packet: a large frame on
 a slow or paced link takes as long as it takes, and only silence ends it.
-`FrameStream::set_block_timeout` changes it.
+If the limits on asking for lost packets ([§4.6](#46-packet-resend)) allow
+requests for longer than the default, the frame waits for the last one. A timeout
+set with `FrameStream::set_block_timeout` holds in any case. Three frames can be
+open at once: whatever it still waits for, a frame closes when the third one
+after it starts.
 
 Incomplete frames are counted and, by default, not delivered.
 `set_deliver_incomplete(true)` hands them over too, with a `status` that says

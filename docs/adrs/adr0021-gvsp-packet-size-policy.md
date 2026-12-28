@@ -160,7 +160,7 @@ bytes.
 This is one model from one vendor. The rule stays as it is for the others: a
 camera that answers with another length loses the probe, not the stream.
 
-## Amendment — 2026-12-28 (#ISSUE)
+## Amendment — 2026-12-28 (#271)
 
 The probe settles on sizes in steps of 4 bytes. The bisection went down to the
 byte. A size such as 6639 reaches the host, but two FLIR Blackfly S cameras

@@ -19,6 +19,13 @@
 //!   while a new one is younger than [`ResendConfig::delay`], or than half the
 //!   time between the last two, unless its trailer is in: some cameras do not
 //!   take a request well while they start a block.
+//! - **Leaders.** One is asked for only while the camera should still have its block:
+//!   early in the block, or after its end if the camera makes pauses between
+//!   blocks. A FLIR Blackfly S that is asked for the leader of a block it no
+//!   longer has stops sending. Any other packet of such a block it refuses.
+//!   A camera answers one request after the other, so none is asked for early
+//!   while more than a few packets are still to come. Nor while packets wait in
+//!   the socket, as they may show that the camera is further on.
 //! - **Ranges.** A gap is one contiguous run of missing ids and goes out as one
 //!   request. A packet that arrives inside a gap splits it.
 //! - **Retries.** A gap still open is asked for again every
@@ -85,6 +92,9 @@ pub(crate) struct ResendRequest {
     pub extended_ids: bool,
 }
 
+/// The leader's packet id.
+const LEADER: u32 = 0;
+
 /// A run of missing packet ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Gap {
@@ -121,6 +131,8 @@ pub(crate) struct ResendState {
     beyond_trailer: bool,
     /// The end of the block is missing and the budget does not cover it.
     end_beyond_budget: bool,
+    /// See [`Self::hold_leader`].
+    leader_waits: bool,
 }
 
 /// What [`ResendState::due`] did.
@@ -207,13 +219,45 @@ impl ResendState {
         let waiting = self
             .gaps
             .iter()
-            .filter(|gap| gap.requests == 0 || gap.due.is_some_and(|due| due <= now));
+            .filter(|gap| gap.due.is_some_and(|due| gap.requests == 0 || due <= now));
         let taken = self.asked + waiting.map(Gap::len).sum::<u64>();
         self.end_beyond_budget = taken + gap.len() > budget;
         if !self.end_beyond_budget {
             self.gaps.push(gap);
             self.frontier = last.saturating_add(1);
         }
+    }
+
+    /// Whether the leader, if it is missing, waits to be asked for. The packets lost
+    /// with it do not.
+    pub(super) fn hold_leader(&mut self, waits: bool) {
+        self.leader_waits = waits;
+    }
+
+    /// Never ask for the leader again: the camera may no longer have the block. It may
+    /// still come.
+    pub(super) fn give_up_leader(&mut self) {
+        if let Some(gap) = self.part_leader() {
+            gap.due = None;
+        }
+    }
+
+    /// The leader's gap, if it is missing, apart from the packets lost with it.
+    fn part_leader(&mut self) -> Option<&mut Gap> {
+        let at = self.gaps.iter().position(|gap| gap.first == LEADER)?;
+        let gap = self.gaps[at];
+        if gap.last > LEADER {
+            self.gaps[at].last = LEADER;
+            let first = LEADER + 1;
+            self.gaps.insert(at + 1, Gap { first, ..gap });
+        }
+        self.gaps.get_mut(at)
+    }
+
+    /// Packets asked for that have not come yet.
+    pub(super) fn waiting(&self) -> u64 {
+        let asked = self.gaps.iter().filter(|gap| gap.requests > 0);
+        asked.map(Gap::len).sum()
     }
 
     /// Whether the block's end was not asked for because of the budget, and the
@@ -314,11 +358,18 @@ impl ResendState {
         if self.spent {
             return done;
         }
+        let is_due = |gap: &Gap| gap.first == LEADER && gap.due.is_some_and(|due| due <= now);
+        if self.leader_waits && self.gaps.iter().any(is_due) {
+            self.part_leader();
+        }
         let budget = config.allowed(packets);
         for gap in &mut self.gaps {
             let Some(due) = gap.due.filter(|due| *due <= now) else {
                 continue;
             };
+            if self.leader_waits && gap.first == LEADER {
+                continue;
+            }
             let len = gap.len();
             if self.asked + len > budget {
                 self.spent = true;
@@ -637,5 +688,23 @@ mod tests {
             state.sent_through(last, t0 + 100 * MS, t0 + 100 * MS, 10);
             assert_eq!(state.frontier() > last, opened, "packets 30 to {last}");
         }
+    }
+
+    /// The leader and packets 1 to 3 are lost and asked for once. While the leader
+    /// waits, and once it is given up, the others keep their times. A leader that comes
+    /// after all has been asked for.
+    #[test]
+    fn a_leader_that_waits_holds_up_nothing_else() {
+        let t0 = Instant::now();
+        let mut state = ResendState::default();
+        state.arrived(4, t0, DEFAULT_RESEND_DELAY);
+        assert_eq!(due(&mut state, t0 + 2 * MS, 100), vec![(0, 3)]);
+        state.hold_leader(true);
+        assert_eq!(due(&mut state, t0 + 22 * MS, 100), vec![(1, 3)]);
+        state.hold_leader(false);
+        assert_eq!(due(&mut state, t0 + 23 * MS, 100), vec![(0, 0)]);
+        state.give_up_leader();
+        assert_eq!(due(&mut state, t0 + 80 * MS, 100), vec![(1, 3)]);
+        assert!(state.arrived(0, t0 + 81 * MS, DEFAULT_RESEND_DELAY));
     }
 }

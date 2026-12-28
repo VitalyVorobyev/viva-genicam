@@ -402,12 +402,12 @@ A request for an older block, whichever of its packets it is for, waits until th
 newest block is as old as the resend delay (2 ms), or half as old as the time
 between the last two blocks if that is less: at more than 500 blocks a second the
 newest is never 2 ms old. A camera that is just starting a block does not take a
-request well: on a BFS-PGE-120S4M (firmware 2209.0.185.0), 58 of 65 requests that
+request well: on a BFS-PGE-120S4M (firmware 2209.0.185.0), 57 of 65 requests that
 arrived within half a millisecond of a leader made it leave out that block's first
-packet, and in 5 of those 65 blocks the pixels from the middle on were the wrong
-ones, with every packet there and no error status. None of 226 requests sent 0.5
-to 5 ms after the leader did any harm. A BFS-PGE-31S4M took all 894 of its requests
-without harm, whenever they came.
+packet, and in 5 of those 57 blocks the pixels from the middle on were the wrong
+ones, with every packet there and no error status. With 226 requests sent 0.5 to
+5 ms after the leader, neither happened. On a BFS-PGE-31S4M, 112 requests in the
+same half millisecond did no harm.
 
 The wait does not shift the tries that follow: each is due 20 ms after the one
 before it was due, not after it went out. Two Blackfly S cameras that sent frames
@@ -421,6 +421,6 @@ do not wait longer for a camera that no longer has it, a final refusal does not
 keep a block open any more.
 
 Measured on two FLIR Blackfly S cameras (BFS-PGE-31S4M, firmware 2201.0.192.0)
-that ran freely while the host's firewall dropped 20% of the trailers: 578 of
-580 frames were whole, against 470 of 578 without this rule. The cameras send a
+that ran freely while the host's firewall dropped 20% of the trailers: 569 of
+578 frames were complete, against 451 of 581 without this rule. The cameras send a
 trailer again when asked.

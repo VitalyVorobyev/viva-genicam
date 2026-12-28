@@ -27,9 +27,10 @@ release opens with what to read before upgrading.
   incomplete, and the packet is asked for again with resend on ([#269]).
 - **Packets lost at the end of a frame are asked for again**, the trailer
   included. Nothing after them in the frame showed that they were missing, so
-  it ended as `TrailerMissing` without a request ([#PR]).
+  it ended as `TrailerMissing` without a request ([#272]).
 
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
+[#272]: https://github.com/VitalyVorobyev/viva-genicam/pull/272
 
 ## Releases
 

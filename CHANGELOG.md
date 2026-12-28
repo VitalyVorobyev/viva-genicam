@@ -13,7 +13,7 @@ release opens with what to read before upgrading.
 ### Changed
 
 - **`Mono10p` and `Mono12p` images, and their Bayer counterparts, unpack two to
-  eight times faster.** A 2048 × 1536 image in `Mono12p` takes 2 ms instead of 9
+  six times faster.** A 2048 × 1536 image in `Mono12p` takes 2 ms instead of 7
   ([#276]).
 
 ### Fixed

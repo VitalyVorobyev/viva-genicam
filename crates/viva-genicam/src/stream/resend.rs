@@ -79,10 +79,8 @@ struct Gap {
     last: u32,
     /// Requests sent for it so far.
     requests: u32,
-    /// When to ask next, or how long the last request may take to be answered.
-    due: Instant,
-    /// Asked for as often as allowed.
-    exhausted: bool,
+    /// When to ask next; `None` once it has been asked for as often as allowed.
+    due: Option<Instant>,
 }
 
 impl Gap {
@@ -138,30 +136,13 @@ impl ResendState {
                     first: self.frontier,
                     last: id - 1,
                     requests: 0,
-                    due: now + delay,
-                    exhausted: false,
+                    due: Some(now + delay),
                 });
             }
             self.frontier = id.saturating_add(1);
             return false;
         }
         self.remove_packet(id).is_some_and(|gap| gap.requests > 0)
-    }
-
-    /// Whether packet `id` is missing and has been asked for.
-    pub(super) fn was_asked_for(&self, id: u32) -> bool {
-        self.gaps
-            .iter()
-            .any(|gap| gap.contains(id) && gap.requests > 0)
-    }
-
-    /// Whether packet `id` is missing and may still come: a request for it has
-    /// time left to be answered, or another is to follow.
-    pub(super) fn may_bring(&self, id: u32, now: Instant) -> bool {
-        self.gaps.iter().any(|gap| {
-            let awaited = gap.requests > 0 && now < gap.due;
-            gap.contains(id) && (awaited || !(self.spent || gap.exhausted))
-        })
     }
 
     /// Remove just this missing id, preserving retry history on either side.
@@ -221,8 +202,7 @@ impl ResendState {
                     first: id,
                     last: id,
                     requests: 0,
-                    due,
-                    exhausted: false,
+                    due: Some(due),
                 }),
             }
             self.frontier = self.frontier.max(id.saturating_add(1));
@@ -239,7 +219,11 @@ impl ResendState {
     /// uncounted.
     pub(super) fn unavailable(&mut self, id: u32, answer: Answer) -> u64 {
         if answer == Answer::Gone {
-            if !self.was_asked_for(id) {
+            if !self
+                .gaps
+                .iter()
+                .any(|gap| gap.contains(id) && gap.requests > 0)
+            {
                 return 0;
             }
             return u64::from(self.remove_packet(id).is_some());
@@ -279,7 +263,7 @@ impl ResendState {
         }
         let budget = (packets as f64 * config.budget).ceil() as u64;
         for gap in &mut self.gaps {
-            if gap.exhausted || gap.due > now {
+            if !gap.due.is_some_and(|due| due <= now) {
                 continue;
             }
             let len = gap.len();
@@ -293,8 +277,7 @@ impl ResendState {
                 done.newly_requested += len;
             }
             gap.requests += 1;
-            gap.exhausted = gap.requests >= config.max_requests;
-            gap.due = now + config.retry_interval;
+            gap.due = (gap.requests < config.max_requests).then(|| now + config.retry_interval);
             out.push(ResendRequest {
                 block_id: block.0,
                 first: gap.first,

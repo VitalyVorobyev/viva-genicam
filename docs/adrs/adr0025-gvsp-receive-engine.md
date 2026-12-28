@@ -293,8 +293,8 @@ asks for the packet, or the block closes `Incomplete`. It still ends the wait
 for a leader sent early. The case was reproduced on the fake camera. A FLIR
 Blackfly S once gave its user a frame reported complete with 609,552 of its
 614,400 bytes, exactly its 68 full packets without the last; an empty packet
-would explain it, but there is no capture. Which empty packets are accepted is
-the SR-35 amendment below.
+would explain it, and the reporter has since recorded one (2026-12-28 amendment
+below). Which empty packets are accepted is in the SR-35 amendment and that one.
 
 **2026-12-26 amendment (SR-36, #255):** a trailer whose packet id was too low
 completed a frame without its last packets: its id less one was taken as the
@@ -366,7 +366,8 @@ missing count and the expected size use this one answer.
   used: the one frame suspected of this fault was a plain `Mono16` image, we do
   not know what a Blackfly S writes in Size Y, and 0.14.0 was as strict. Without
   an empty packet such a block still completes at the trailer's count.
-- **Any other block** (event data, chunks, vendor and unnamed formats, an image
+- **Any other block** *(superseded by the 2026-12-28 amendment: it is
+  incomplete)* (event data, chunks, vendor and unnamed formats, an image
   above `PayloadSize`) has no size to hold the packet against. Refusing it would
   cost a camera that ends its blocks this way every such frame; accepting it
   wrongly costs what it did before #256. So it is accepted, but not before
@@ -424,3 +425,41 @@ Measured on two FLIR Blackfly S cameras (BFS-PGE-31S4M, firmware 2201.0.192.0)
 that ran freely while the host's firewall dropped 20% of the trailers: 569 of
 578 frames were complete, against 451 of 581 without this rule. The cameras send a
 trailer again when asked.
+
+**2026-12-28 amendment (SR-35, #255):** an empty packet stands for lost data
+unless the block's size proves otherwise. The amendment above took it for the end
+of any block whose size nothing gives; that was never released.
+
+*Reported* ([#255](https://github.com/VitalyVorobyev/viva-genicam/issues/255#issuecomment-8154409599)),
+for two FLIR BFS-PGE-31S4M cameras with firmware 2201.0.192.0: while the camera
+sends a packet again, it sometimes skips the frame's own next packet and sends an
+empty one instead, about once in 550 to 900 packets sent again. In all 95 cases
+examined, a packet with data had been skipped; the camera sends it only if asked.
+Mostly the empty packet has the id of an earlier one, in 13 cases that of the
+skipped one. If that is the last of the frame, 0.13.2 called the frame complete
+with 609,552 of its 614,400 bytes, the frame first reported. With 0.14.0 none of
+579,938 acquisitions that lost packets came out complete but short.
+
+Chunks were off in those cases. With chunks on (payload type `0x0005`) the same
+cameras [did the same](https://github.com/VitalyVorobyev/viva-genicam/issues/255#issuecomment-8158763987):
+162 empty packets among 103,941 sent again, each in place of a skipped packet
+with data. 143 had the id of an earlier packet, 17 that of the skipped one and 2
+that of the one after it. Twice the skipped packet was the last of the frame. All
+10,198 complete frames had their whole image and chunks, but no empty packet had
+the id of a frame's last packet, so the case below was not reached on hardware.
+
+**The rule.** The block can do without an empty last packet only where the full
+packets before it hold all of its data (`BlockInFlight::last_needed`):
+
+- **A plain image**: as above.
+- **Any other block**: all the bytes announced, as in 0.14.0. That is
+  `PayloadSize` with chunks, unless it is smaller than the leader's image and so
+  stale; else the leader's geometry.
+- **Where neither is known**, never.
+
+Otherwise the packet is a gap like any other. Resend asks for it, and only its
+data closes it: a refusal, another empty packet or the end of the requests leaves
+the block `Incomplete`. The cost falls on a camera that does end a block of
+unknown size with an empty packet. None has been seen (backlog SR-35), its frames
+would be marked `Incomplete` rather than silently short, and 0.14.0 treats them
+the same way.

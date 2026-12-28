@@ -2580,19 +2580,20 @@ mod tests {
     /// What two BFS-PGE-31S4M cameras do, from the recording on #255: while a
     /// lost packet is sent again, the block's own next packet is skipped, and an
     /// empty one goes out in its place. Mostly that has the id of an earlier
-    /// packet, sometimes the id of the skipped one. The camera sends the skipped
+    /// packet, sometimes the id of the skipped one or of the one after it, with
+    /// chunks (`0x0005`) and without. The camera sends the skipped
     /// packet only if asked, so without it the block is never complete.
     #[test]
     fn a_packet_skipped_for_an_empty_one_is_asked_for() {
         const LOST: usize = 11;
-        for payload_type in [0x0001, 0x4001] {
+        for payload_type in [0x0001, 0x4001, 0x0005] {
             let mut block = BlockSpec::image(3, 640, 480, 0x0110_0007, 9000);
             block.payload_type = payload_type;
             let img = image(614_400, 84);
             let datagrams = block_datagrams(&block, &img);
             assert_eq!(datagrams.len(), 71, "69 data packets");
             for skipped in [21, 69] {
-                for empty_id in [skipped - 5, skipped] {
+                for empty_id in [skipped - 5, skipped, skipped + 1] {
                     for comes in [true, false] {
                         let case = format!(
                             "type {payload_type:#06x}, {skipped} skipped, {empty_id} empty, \

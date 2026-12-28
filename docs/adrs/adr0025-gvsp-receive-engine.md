@@ -396,8 +396,13 @@ skipped one. If that is the last of the frame, 0.13.2 called the frame complete
 with 609,552 of its 614,400 bytes, the frame first reported. With 0.14.0 none of
 579,938 acquisitions that lost packets came out complete but short.
 
-*Inferred*: that such a camera does the same in a block with chunks. The report
-does not name the payload types.
+Chunks were off in those cases. With chunks on (payload type `0x0005`) the same
+cameras [did the same](https://github.com/VitalyVorobyev/viva-genicam/issues/255#issuecomment-8158763987):
+162 empty packets among 103,941 sent again, each in place of a skipped packet
+with data. 143 had the id of an earlier packet, 17 that of the skipped one and 2
+that of the one after it. Twice the skipped packet was the last of the frame. All
+10,198 complete frames had their whole image and chunks, but no empty packet had
+the id of a frame's last packet, so the case below was not reached on hardware.
 
 **The rule.** The block can do without an empty last packet only where the full
 packets before it hold all of its data (`BlockInFlight::last_needed`):

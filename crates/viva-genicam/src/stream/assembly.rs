@@ -680,8 +680,14 @@ impl Assembler {
     /// made it leave out that block's first packet, and at times send the wrong
     /// pixels for the rest of the block. The wait is as long as a gap's, but no
     /// more than half the time between the last two blocks: at a high frame
-    /// rate a block is never old, and nothing would be asked for.
+    /// rate a block is never old, and nothing would be asked for. Nor does
+    /// anything wait once the block's trailer is in: the thread only looks when a
+    /// packet arrives or after [`TICK`](super::receiver::TICK), and in the pause
+    /// after a short block it would be too late.
     fn newest_is_starting(&self, now: Instant) -> bool {
+        if self.in_flight.back().is_some_and(|b| b.trailer.is_some()) {
+            return false;
+        }
         let mut newest_first = self.in_flight.iter().rev().map(|block| block.first_packet);
         let (Some(newest), Some(before)) = (newest_first.next(), newest_first.next()) else {
             return false;
@@ -3078,15 +3084,43 @@ mod tests {
                 let sent = block_datagrams(&spec(5 + n, 64, 320), &image(20_480, 5));
                 let lost = if n == 0 { 3..4 } else { 0..0 };
                 let starts = t0 + Duration::from_micros(n * apart);
+                let trailer = sent.len() - 1;
                 feed(&mut asm, &sent[..lost.start], starts);
-                feed(&mut asm, &sent[lost.end..], starts);
+                feed(&mut asm, &sent[lost.end..trailer], starts);
                 for us in (n * apart..(n + 1) * apart).step_by(100) {
+                    if us == (n + 1) * apart - 100 {
+                        feed(&mut asm, &sent[trailer..], t0 + Duration::from_micros(us));
+                    }
                     let requests = due(&mut asm, t0 + Duration::from_micros(us));
                     asked.extend(requests.iter().map(|r| (r.block_id, r.first, r.last, us)));
                 }
             }
             assert_eq!(asked, vec![(5, 3, 3, 2300)], "blocks {apart} us apart");
         }
+    }
+
+    /// The receive thread only looks when a packet arrives, or after 5 ms without
+    /// one. Where short blocks follow fast with a pause after each, it looks only
+    /// while one comes in: the request goes out with the last packet of that.
+    #[test]
+    fn a_request_does_not_wait_for_a_time_when_nobody_looks() {
+        let (mut asm, _) = resend_assembler();
+        let t0 = Instant::now();
+        let mut asked = Vec::new();
+        let mut now = t0;
+        for n in 0..3 {
+            // Packet 3 of the first block is lost. One comes every 5 us.
+            now = t0 + n * MS;
+            for datagram in block_datagrams(&spec(5 + u64::from(n), 64, 320), &image(20_480, 5)) {
+                now += Duration::from_micros(5);
+                if (n, datagram.packet_id) != (0, 3) {
+                    feed(&mut asm, &[datagram], now);
+                    let requests = due(&mut asm, now);
+                    asked.extend(requests.iter().map(|r| (r.block_id, r.first, r.last, now)));
+                }
+            }
+        }
+        assert_eq!(asked, vec![(5, 3, 3, now)]);
     }
 
     /// A request that waited for a new block to get going does not put off the
@@ -3106,7 +3140,8 @@ mod tests {
         for now in (0..61_800).step_by(100) {
             match now {
                 18_900 => drop(feed(&mut asm, &sent[13..], t0 + us(now))),
-                20_600 => drop(feed(&mut asm, &block(6), t0 + us(now))),
+                20_600 => drop(feed(&mut asm, &block(6)[..12], t0 + us(now))),
+                24_600 => drop(feed(&mut asm, &block(6)[12..], t0 + us(now))),
                 41_200 => drop(feed(&mut asm, &block(7), t0 + us(now))),
                 _ => {}
             }

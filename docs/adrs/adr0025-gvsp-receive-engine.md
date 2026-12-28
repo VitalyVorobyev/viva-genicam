@@ -402,7 +402,9 @@ without its trailer.
 A request for an older block, whichever of its packets it is for, waits until the
 newest block is as old as the resend delay (2 ms), or half as old as the time
 between the last two blocks if that is less: at more than 500 blocks a second the
-newest is never 2 ms old. A camera that is just starting a block does not take a
+newest is never 2 ms old. Nor does it wait once the newest block's trailer is in, as
+the receive thread may not look again before the next one starts: it only does when a
+packet arrives, or after 5 ms. A camera that is just starting a block does not take a
 request well: on a BFS-PGE-120S4M (firmware 2209.0.185.0), 57 of 65 requests that
 arrived within half a millisecond of a leader made it leave out that block's first
 packet, and in 5 of those 57 blocks the pixels from the middle on were the wrong

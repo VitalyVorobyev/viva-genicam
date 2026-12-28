@@ -29,9 +29,10 @@ release opens with what to read before upgrading.
   size such as 6639, for example when a test packet was lost. A FLIR Blackfly S
   then sends shifted image data once it has sent a packet again, and the frame
   was reported complete. The size taken from the interface's MTU is rounded down
-  in the same way ([#PR]).
+  in the same way ([#273]).
 
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
+[#273]: https://github.com/VitalyVorobyev/viva-genicam/pull/273
 
 ## Releases
 

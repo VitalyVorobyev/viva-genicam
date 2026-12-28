@@ -15,14 +15,14 @@ release opens with what to read before upgrading.
 - **Python: the limits on asking for lost packets.** `stream()` takes
   `resend_budget`, `resend_max_requests` and `resend_retry_ms`, which only Rust
   could set. With larger ones, frames survive a moment in which several cameras
-  overload one link. The defaults are unchanged ([#PR]).
+  overload one link. The defaults are unchanged ([#275]).
 
 ### Fixed
 
 - **The default block timeout no longer cuts short the requests for lost
   packets.** A frame closed 100 ms after its last packet, so of ten requests 40 ms
   apart only three were made. With the default limits nothing changes, and a
-  timeout set with `FrameStream::set_block_timeout` holds as before ([#PR]).
+  timeout set with `FrameStream::set_block_timeout` holds as before ([#275]).
 - **A feature over a locked node reports itself read-only.** A Basler
   acA1600-20gm's `ExposureTimeAbs` showed `RW` while `ExposureTimeRaw`, which it
   writes through, was locked and refused the write. A saved configuration
@@ -38,6 +38,7 @@ release opens with what to read before upgrading.
   incomplete, and the packet is asked for again with resend on ([#269]).
 
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
+[#275]: https://github.com/VitalyVorobyev/viva-genicam/pull/275
 
 ## Releases
 

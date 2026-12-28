@@ -612,6 +612,119 @@ fn an_integer_p_inc_binds_the_write_and_the_reported_range() {
     assert_eq!(io.writes(), [(0x100, be32(24))]);
 }
 
+/// A Basler acA4024-8gm's `ExposureTimeAbs`, with the limits its registers
+/// hold: the time goes through a `<Converter>` into an `<Integer>` that takes
+/// 35 us and every 35 us more. pylon sets 1015 us on the camera when asked for
+/// 1000, and GenICam's reference implementation writes the same values as here.
+#[test]
+fn a_float_over_a_stepped_integer_goes_to_the_nearest_step() {
+    const XML: &str = r#"
+        <RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+            <Float Name="ExposureTimeAbs"><pValue>N578</pValue><Unit>us</Unit></Float>
+            <Converter Name="N578">
+                <FormulaTo>FROM</FormulaTo><FormulaFrom>TO</FormulaFrom>
+                <pValue>ExposureTimeRaw</pValue><Slope>Increasing</Slope>
+            </Converter>
+            <Integer Name="ExposureTimeRaw">
+                <pValue>N574</pValue>
+                <pMin>N575</pMin><pMax>N576</pMax><pInc>N577</pInc>
+            </Integer>
+            <IntReg Name="N574">
+                <Address>0x40464</Address><Length>4</Length><AccessMode>RW</AccessMode>
+                <Sign>Unsigned</Sign><Endianess>BigEndian</Endianess>
+            </IntReg>
+            <IntReg Name="N575">
+                <Address>0x40468</Address><Length>4</Length><AccessMode>RO</AccessMode>
+                <Sign>Unsigned</Sign><Endianess>BigEndian</Endianess>
+            </IntReg>
+            <IntReg Name="N576">
+                <Address>0x4046C</Address><Length>4</Length><AccessMode>RO</AccessMode>
+                <Sign>Unsigned</Sign><Endianess>BigEndian</Endianess>
+            </IntReg>
+            <IntReg Name="N577">
+                <Address>0x40470</Address><Length>4</Length><AccessMode>RO</AccessMode>
+                <Sign>Unsigned</Sign><Endianess>BigEndian</Endianess>
+            </IntReg>
+        </RegisterDescription>
+    "#;
+    let mut nodemap = nodemap(XML);
+    let io = MemIo::with(&[
+        (0x40464, be32(10_010)),
+        (0x40468, be32(35)),
+        (0x4046C, be32(10_000_000)),
+        (0x40470, be32(35)),
+    ]);
+    let asked = [35.0, 36.0, 500.0, 1000.0, 1015.0, 1032.4, 1032.5, 33_300.0];
+    let steps = [35, 35, 490, 1015, 1015, 1015, 1050, 33_285];
+    for us in asked {
+        nodemap.set_float("ExposureTimeAbs", us, &io).expect("us");
+    }
+    assert_eq!(io.writes(), steps.map(|raw| (0x40464, be32(raw))));
+
+    // Too short, too long, and rounded up past the longest step.
+    for us in [10.0, 10_000_100.0] {
+        let err = nodemap.set_float("ExposureTimeAbs", us, &io);
+        assert!(
+            matches!(err, Err(GenApiError::Range { .. })),
+            "{us}: {err:?}"
+        );
+    }
+    io.device_sets(0x4046C, &be32(1000));
+    nodemap.invalidate_all();
+    let err = nodemap.set_float("ExposureTimeAbs", 1000.0, &io);
+    assert!(matches!(err, Err(GenApiError::Range { .. })), "{err:?}");
+    // Who writes the integer itself sees its steps, and has to hit one.
+    let err = nodemap.set_integer("ExposureTimeRaw", 500, &io);
+    assert!(matches!(err, Err(GenApiError::Range { .. })), "{err:?}");
+    assert_eq!(io.writes().len(), steps.len());
+}
+
+/// Steps are counted in integers: a value beyond a float's 53 bits that is on
+/// one stays there, and so does one far from a minimum at the end of the range.
+/// A half goes up below zero too.
+#[test]
+fn the_nearest_step_is_right_for_any_integer() {
+    for (min, max, inc, value, step) in [
+        (
+            0,
+            1 << 54,
+            2,
+            9_007_199_254_740_994.0,
+            9_007_199_254_740_994,
+        ),
+        (i64::MIN, i64::MAX, 2, 0.0, 0),
+        (i64::MIN, i64::MAX, 2, 1.0, 2),
+        (-100, 100, 10, -35.0, -30),
+        (-100, 100, 10, -35.1, -40),
+        (-100, 100, 10, -34.9, -30),
+        (0, 100, 5, 7.4, 5),
+        (0, 100, 5, 7.5, 10),
+    ] {
+        let xml = format!(
+            r#"
+            <RegisterDescription SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+                <Converter Name="Value">
+                    <FormulaTo>FROM</FormulaTo><FormulaFrom>TO</FormulaFrom>
+                    <pValue>Steps</pValue>
+                </Converter>
+                <Integer Name="Steps">
+                    <pValue>Reg</pValue><Min>{min}</Min><Max>{max}</Max><Inc>{inc}</Inc>
+                </Integer>
+                <IntReg Name="Reg">
+                    <Address>0x100</Address><Length>8</Length><AccessMode>RW</AccessMode>
+                    <Sign>Signed</Sign><Endianess>BigEndian</Endianess>
+                </IntReg>
+            </RegisterDescription>
+            "#
+        );
+        let io = MemIo::default();
+        let set = nodemap(&xml).set_float("Value", value, &io);
+        assert!(set.is_ok(), "{value} in {min}..={max} by {inc}: {set:?}");
+        let written: i64 = step;
+        assert_eq!(io.writes(), [(0x100, written.to_be_bytes().to_vec())]);
+    }
+}
+
 /// GA-33. §2.8.9: a `<Float>` has `<pMin>`/`<pMax>` too (390/372 corpus
 /// nodes). FLIR's `ExposureTime` takes both from `<IntSwissKnife>`s over
 /// device registers; here they are plain registers.

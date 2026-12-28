@@ -64,7 +64,9 @@ Each helper tries the names in order and uses the first the camera declares,
 then says which one that was, with its unit. `ExposureTime` and
 `ExposureTimeAbs` are in microseconds and `Gain` in decibels; `ExposureTimeRaw`
 and `GainRaw` are in the camera's own units, so the value you write means what
-that camera's manual says it means.
+that camera's manual says it means. Some cameras take only certain times, such as
+multiples of 35 us: `ExposureTimeAbs` then goes to the nearest one, and
+`ExposureTimeRaw` has to be given one. Read it back to see which it is.
 
 ## Region of interest and binning
 

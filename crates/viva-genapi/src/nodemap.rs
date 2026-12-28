@@ -887,9 +887,46 @@ impl NodeMap {
                 self.write_float(target, value.as_f64(), io, stack)
             }
             Some(Node::Boolean(_)) => self.write_bool(target, value.is_truthy(), io, stack),
-            Some(_) => self.write_referenced_integer(target, sk_to_i64(target, value)?, io, stack),
+            Some(_) => {
+                let value = self.nearest_integer(target, value, io)?;
+                self.write_referenced_integer(target, value, io, stack)
+            }
             None => Err(GenApiError::NodeNotFound(target.to_string())),
         }
+    }
+
+    /// The integer `target` takes for a value that reaches it through a float:
+    /// the nearest one its increment allows, a half going up.
+    ///
+    /// The float in front does not say that the integer behind it has steps, so
+    /// nobody can be asked to hit one. A write to the integer itself has to,
+    /// and a value outside the range is left for that check to refuse (see
+    /// [`Self::ensure_integer_in_range`]).
+    fn nearest_integer(
+        &self,
+        target: &str,
+        value: SkValue,
+        io: &dyn RegisterIo,
+    ) -> Result<i64, GenApiError> {
+        let rounded = sk_to_i64(target, value)?;
+        let (SkValue::Float(exact), Some(Node::Integer(_))) = (value, self.nodes.get(target))
+        else {
+            return Ok(rounded);
+        };
+        let [min, max, inc] = self.integer_limits(target, io)?;
+        let outside = min.is_some_and(|min| rounded < min) || max.is_some_and(|max| rounded > max);
+        let Some(inc) = inc.filter(|inc| *inc > 1 && !outside) else {
+            return Ok(rounded);
+        };
+        // In integers, as a float has only 53 bits: `whole` is `exact` without
+        // its fraction, `below` the last step up to it, and the next one is
+        // nearer, or as near, if `exact` is past the middle between them.
+        let (min, inc) = (i128::from(min.unwrap_or(0)), i128::from(inc));
+        let whole = exact.floor() as i128;
+        let below = min + (whole - min).div_euclid(inc) * inc;
+        let past = 2 * (whole - below) + i128::from(exact - exact.floor() >= 0.5);
+        let nearest = if past >= inc { below + inc } else { below };
+        Ok(i64::try_from(nearest).unwrap_or(rounded))
     }
 
     fn write_integer(
@@ -2713,6 +2750,22 @@ impl NodeMap {
         )
     }
 
+    /// The minimum, maximum and increment of an integer in force, each `None`
+    /// where the node has none.
+    fn integer_limits(
+        &self,
+        name: &str,
+        io: &dyn RegisterIo,
+    ) -> Result<[Option<i64>; 3], GenApiError> {
+        let mut stack = HashSet::new();
+        let mut bound = |which| -> Result<Option<i64>, GenApiError> {
+            self.limit(name, which, io, &mut stack)?
+                .map(|v| sk_to_i64(name, v))
+                .transpose()
+        };
+        Ok([bound(Limit::Min)?, bound(Limit::Max)?, bound(Limit::Inc)?])
+    }
+
     /// Refuse an integer write outside the restriction parameters in force.
     ///
     /// `value` must lie in `[Min, Max]` and be `Min` plus a whole number of
@@ -2724,13 +2777,7 @@ impl NodeMap {
         value: i64,
         io: &dyn RegisterIo,
     ) -> Result<(), GenApiError> {
-        let mut stack = HashSet::new();
-        let mut bound = |which| -> Result<Option<i64>, GenApiError> {
-            self.limit(name, which, io, &mut stack)?
-                .map(|v| sk_to_i64(name, v))
-                .transpose()
-        };
-        let (min, max, inc) = (bound(Limit::Min)?, bound(Limit::Max)?, bound(Limit::Inc)?);
+        let [min, max, inc] = self.integer_limits(name, io)?;
         if let Some(min) = min
             && value < min
         {

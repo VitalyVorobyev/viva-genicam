@@ -1105,10 +1105,12 @@ async fn test_probe_leaves_the_device_holding_the_negotiated_size() {
 /// it is. A size the caller set stands where nothing is probed.
 #[tokio::test]
 async fn test_sizes_picked_by_the_library_are_multiples_of_4() {
+    // `target_mtu` only lowers the MTU of the interface: 1500 for Windows' loopback.
+    let jumbo = gige::mtu(&loopback_iface()).bytes().min(8950) / 4 * 4;
     for (mtu, explicit, probe, expected) in [
         (Some(1450), None, true, 1448),
-        (Some(8950), None, true, 8948),
-        (Some(8950), None, false, 8948),
+        (Some(8950), None, true, jumbo),
+        (Some(8950), None, false, jumbo),
         (None, Some(8999), true, 8996),
         (None, Some(1450), true, 1450),
         (None, Some(8999), false, 8999),

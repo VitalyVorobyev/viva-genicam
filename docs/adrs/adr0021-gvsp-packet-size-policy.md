@@ -142,5 +142,19 @@ counted: on the fake, a GVSP leader from an acquisition that should not have
 been running passed a 16,384-byte probe on a path that carries 9,244 bytes,
 and the stream that followed lost every data packet. aravis discards late
 packets by the same length test (`test_packet_check`) — corroboration only.
-Whether every camera's test packet has exactly that length is open (backlog
-SR-34); one that does not is treated as a camera that does not answer probes.
+A camera whose test packet has another length is treated as one that does not
+answer probes, and keeps the size asked for.
+
+## Amendment — 2026-12-28 (SR-34)
+
+The length rule rested on no camera. A contributor has now measured it with a
+packet capture ([#259](https://github.com/VitalyVorobyev/viva-genicam/pull/259#issuecomment-8100433591)):
+on two idle FLIR Blackfly S BFS-PGE-31S4M cameras (firmware 2201.0.192.0),
+76 test packets were asked for in six sizes from 1500 to 9000 bytes, and each
+request was answered by exactly one packet of the size asked for. The numbers
+are theirs; the capture is not in this repository. An earlier log from the
+same model, with 0.13.2 and the camera idle, shows the probe accepting 9000
+bytes.
+
+This is one model from one vendor. The rule stays as it is for the others: a
+camera that answers with another length loses the probe, not the stream.

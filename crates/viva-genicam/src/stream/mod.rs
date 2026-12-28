@@ -1879,6 +1879,9 @@ mod tests {
         for len in [44, 8972] {
             sender.send_to(&vec![0u8; len], to).expect("send");
         }
+        // Sent is not yet queued: loopback can deliver a moment later. Blocking
+        // the thread waits for that without letting the runtime notice.
+        std::thread::sleep(Duration::from_millis(50));
         let receiver = discard_queued(receiver).expect("discard");
         let mut buf = [0u8; 64];
         let left = tokio::time::timeout(Duration::from_millis(50), receiver.recv_from(&mut buf));

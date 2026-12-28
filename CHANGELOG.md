@@ -21,10 +21,10 @@ release opens with what to read before upgrading.
 - **A `<Float>` or `<String>` whose value depends on itself is an error.**
   Reading one in a malformed document, or writing such a `<String>`, overflowed
   the stack and ended the process ([#269]).
-- **A GigE frame that ends with an empty data packet is complete again when it
-  carries less than announced**, such as a variable-height frame or event data;
-  0.14.0 reported it incomplete. An image that lacks pixels there is still
-  incomplete, and the packet is asked for again with resend on ([#269]).
+- **A GigE image with fewer lines than announced is complete again when it ends
+  with an empty data packet.** 0.14.0 reported it incomplete. The trailer must
+  give the number of lines. Where the size of a frame is not known, an empty
+  packet still counts as lost data, as in 0.14.0 ([#269]).
 - **The packet-size probe settles on a multiple of 4 bytes.** It could end at a
   size such as 6639, for example when a test packet was lost. A FLIR Blackfly S
   then sends shifted image data once it has sent a packet again, and the frame

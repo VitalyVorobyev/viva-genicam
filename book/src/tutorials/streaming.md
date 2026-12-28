@@ -290,6 +290,12 @@ cameras that do not implement the mechanism are not walked down to 1500.
 `StreamOptions::probe(false)` (Python: `probe=False`) turns it off and makes
 preserve literal.
 
+The probe settles on a **multiple of 4** bytes, and auto starts from one. If you
+turn the probe off, choose a multiple of 4 yourself: at other sizes a FLIR
+Blackfly S sends shifted images once it has had to send a packet again, and the
+frames still count as complete
+([#271](https://github.com/VitalyVorobyev/viva-genicam/issues/271)).
+
 Cameras **clamp** a packet size they cannot honour, and the write succeeds when
 they do — nothing on the wire distinguishes "accepted" from "accepted and
 reduced". The library reads `GevSCPSPacketSize` back after writing it and
@@ -388,8 +394,13 @@ camera says it can (bit `0x4` of its GVCP Capability register): a gap in a
 frame's packets that is still open after 2 ms is requested, again every 20 ms
 while it stays open, three times at most, and never more than a quarter of the
 frame's packets in all. A frame that lost more than that is not worth flooding
-the camera for; it closes incomplete. A lost trailer cannot be asked for —
-nothing after it says it is missing.
+the camera for; it closes incomplete. A trailer that does not come within 2 ms of
+the last data packet is asked for too. Where the last data packets are lost with
+it, that is noticed once the next frame is 2 ms under way, or if none comes, after
+half the block timeout (50 ms by default, see
+`FrameStream::set_block_timeout`). They are then requested the same way, as
+long as the frame's end is known: from its leader, from `PayloadSize` where it
+carries chunks, or from a last data packet that is shorter than the others.
 
 Requests leave from the stream's own socket for the camera's control port
 (UDP 3956), and the packets come back on the stream. A firewall that admits

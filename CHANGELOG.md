@@ -17,12 +17,24 @@ release opens with what to read before upgrading.
   could set. With larger ones, frames survive a moment in which several cameras
   overload one link. The defaults are unchanged ([#275]).
 
+### Changed
+
+- **`Mono10p` and `Mono12p` images, and their Bayer counterparts, unpack two to
+  six times faster.** A 2048 × 1536 image in `Mono12p` takes 2 ms instead of 7
+  ([#276]).
+
 ### Fixed
 
 - **The default block timeout no longer cuts short the requests for lost
   packets.** A frame closed 100 ms after its last packet, so of ten requests 40 ms
-  apart only three were made. With the default limits nothing changes, and a
-  timeout set with `FrameStream::set_block_timeout` holds as before ([#275]).
+  apart only three were made. With the default limits only a frame that lost its
+  end can stay open longer, until its third request has had 20 ms. A timeout set
+  with `FrameStream::set_block_timeout` holds as before ([#275]).
+- **A float over an integer with an increment goes to the nearest step.** A
+  Basler acA4024-8gm refused an `ExposureTimeAbs` of 1000 us, as the
+  `ExposureTimeRaw` it writes through takes 35 us and every 35 us more. It is
+  now set to 1015 us, as by pylon. A write to the integer itself still has to
+  be on a step ([#274]).
 - **A feature over a locked node reports itself read-only.** A Basler
   acA1600-20gm's `ExposureTimeAbs` showed `RW` while `ExposureTimeRaw`, which it
   writes through, was locked and refused the write. A saved configuration
@@ -36,9 +48,21 @@ release opens with what to read before upgrading.
   with an empty data packet.** 0.14.0 reported it incomplete. The trailer must
   give the number of lines. Where the size of a frame is not known, an empty
   packet still counts as lost data, as in 0.14.0 ([#269]).
+- **Packets lost at the end of a frame are asked for again**, the trailer
+  included. Nothing after them in the frame showed that they were missing, so
+  it ended as `TrailerMissing` without a request ([#272]).
+- **The packet-size probe settles on a multiple of 4 bytes.** It could end at a
+  size such as 6639, for example when a test packet was lost. A FLIR Blackfly S
+  then sends shifted image data once it has sent a packet again, and the frame
+  was reported complete. The size taken from the interface's MTU is rounded down
+  in the same way ([#273]).
 
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
+[#272]: https://github.com/VitalyVorobyev/viva-genicam/pull/272
+[#273]: https://github.com/VitalyVorobyev/viva-genicam/pull/273
+[#274]: https://github.com/VitalyVorobyev/viva-genicam/pull/274
 [#275]: https://github.com/VitalyVorobyev/viva-genicam/pull/275
+[#276]: https://github.com/VitalyVorobyev/viva-genicam/pull/276
 
 ## Releases
 

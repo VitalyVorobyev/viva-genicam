@@ -139,9 +139,9 @@ Added in milestone S (backlog SR-04, SR-03, SR-22):
   overtaken fills it first — as one request for the whole run, then every
   20 ms while it stays open, three requests at most. A block's requests,
   retries included, stop at a quarter of its packets (rounded up). The
-  numbers are `FrameStream` setters. A lost trailer is never asked for:
-  nothing after it says it is missing. A refused or short packet counts as
-  arrived — the camera would send the same bytes again; one that carries no
+  numbers are `FrameStream` setters. A lost trailer was originally never asked
+  for (see the 2026-12-26 amendment for #260). A refused or short packet counts
+  as arrived — the camera would send the same bytes again; one that carries no
   data does not (2026-12-26 amendment).
 - **The request** is `PACKETRESEND_CMD` in the layout Wireshark dissects — 12
   bytes, or 20 with extended ids (flag `0x10`) — with no acknowledgement
@@ -383,6 +383,52 @@ missing count and the expected size use this one answer.
 
 An empty packet accepted without a known size is still counted in
 `packets_ignored_malformed`, so a complete frame that lacks data leaves a trace.
+
+**2026-12-26 amendment (#260):** ask for packets lost at the end of a block, the
+trailer included. Originally nothing did, as nothing after them in the block
+says that they are missing, and the frame ended as `TrailerMissing`. A block now
+counts as sent once its last data packet is in, or a newer block has started, and
+it has been quiet for the resend delay; or once its data has stopped for half the
+block timeout. In the newest block a leader alone does not count, as some cameras
+send it early, and the blocks before a restarted acquisition are left alone. What
+is then missing up to the trailer becomes a gap like any other.
+
+A short last packet shows where the block ends (SR-36). Without one, the
+leader's geometry does for a plain image, and `PayloadSize` for one with chunks
+or without its leader. An empty packet right after the data moves the trailer
+one further (SR-35). A gap that the budget does not cover is not opened: if the
+camera had only paused, asking for the rest of the block would leave nothing for
+a packet lost later. The block then counts in `resend_budget_spent` if it closes
+without its trailer.
+
+A request for an older block, whichever of its packets it is for, waits until the
+newest block is as old as the resend delay (2 ms), or half as old as the time
+between the last two blocks if that is less: at more than 500 blocks a second the
+newest is never 2 ms old. Nor does it wait once the newest block's trailer is in, as
+the receive thread may not look again before the next one starts: it only does when a
+packet arrives, or after 5 ms. A camera that is just starting a block does not take a
+request well: on a BFS-PGE-120S4M (firmware 2209.0.185.0), 57 of 65 requests that
+arrived within half a millisecond of a leader made it leave out that block's first
+packet, and in 5 of those 57 blocks the pixels from the middle on were the wrong
+ones, with every packet there and no error status. With 226 requests sent 0.5 to
+5 ms after the leader, neither happened. On a BFS-PGE-31S4M, 112 requests in the
+same half millisecond did no harm.
+
+The wait does not shift the tries that follow: each is due 20 ms after the one
+before it was due, not after it went out. Two Blackfly S cameras that sent frames
+of 20 ms without a pause, with 40% of nine packets near each frame's end dropped,
+also when sent again, completed 75% of their frames before this rule and 66% with a
+wait that did shift them: the third request came after the frame had been closed
+to make room.
+
+The end is asked for later than other packets. So that complete frames behind it
+do not wait longer for a camera that no longer has it, a final refusal does not
+keep a block open any more.
+
+Measured on two FLIR Blackfly S cameras (BFS-PGE-31S4M, firmware 2201.0.192.0)
+that ran freely while the host's firewall dropped 20% of the trailers: 569 of
+578 frames were complete, against 451 of 581 without this rule. The cameras send a
+trailer again when asked.
 
 **2026-12-28 amendment (SR-35, #255):** an empty packet stands for lost data
 unless the block's size proves otherwise. The amendment above took it for the end

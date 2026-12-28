@@ -9,21 +9,27 @@
 //!   the next one expected opens a gap: every id in between is missing. A gap
 //!   is not asked for until it is [`ResendConfig::delay`] old, so a packet
 //!   that was only overtaken fills it first.
+//! - **The end.** Nothing in a block says that its own last packets are
+//!   missing. Once the assembler takes the block to have been sent whole, what
+//!   is missing of it up to the trailer is a gap too
+//!   ([`ResendState::sent_through`]), if the budget covers it.
+//!   What is missing beyond a trailer whose id is too low, the assembler names
+//!   ([`ResendState::beyond_trailer`]).
+//! - **New blocks.** The assembler does not ask for an older block's packets
+//!   while a new one is younger than [`ResendConfig::delay`], or than half the
+//!   time between the last two: some cameras do not take a request well while
+//!   they start a block.
 //! - **Ranges.** A gap is one contiguous run of missing ids and goes out as one
 //!   request. A packet that arrives inside a gap splits it.
 //! - **Retries.** A gap still open is asked for again every
 //!   [`ResendConfig::retry_interval`], at most [`ResendConfig::max_requests`]
-//!   times in all.
+//!   times in all. A request that had to wait does not put off the next ones.
 //! - **Budget.** A block's requests — retries included — stop once they would
 //!   ask for more than [`ResendConfig::budget`] of its packets.
 //! - **Answers.** A camera that cannot resend says so with a bare GVSP header
 //!   whose status names why; the final ones stop retries for the named packet
 //!   (or that packet and its predecessors), preserving recoverable neighbours
 //!   ([`ResendState::unavailable`]).
-//!
-//! A lost trailer is never asked for: nothing after it says it is missing.
-//! Data packets missing beyond a trailer whose id is too low are named by the
-//! assembler ([`ResendState::beyond_trailer`]).
 
 use std::time::{Duration, Instant};
 
@@ -60,6 +66,13 @@ impl Default for ResendConfig {
             max_requests: DEFAULT_RESEND_MAX_REQUESTS,
             budget: DEFAULT_RESEND_BUDGET,
         }
+    }
+}
+
+impl ResendConfig {
+    /// How many packets a block of `packets` may ask for, retries included.
+    pub(super) fn allowed(&self, packets: u64) -> u64 {
+        (packets as f64 * self.budget).ceil() as u64
     }
 }
 
@@ -117,6 +130,8 @@ pub(crate) struct ResendState {
     spent: bool,
     /// [`Self::beyond_trailer`] has opened its gaps.
     beyond_trailer: bool,
+    /// The end of the block is missing and the budget does not cover it.
+    end_beyond_budget: bool,
 }
 
 /// What [`ResendState::due`] did.
@@ -142,6 +157,9 @@ impl ResendState {
     /// Packet `id` arrived at `now`. Returns whether it had been asked for.
     pub(super) fn arrived(&mut self, id: u32, now: Instant, delay: Duration) -> bool {
         if id >= self.frontier {
+            // The camera had not sent the end yet: whether the budget covers it
+            // is seen when it is missing again.
+            self.end_beyond_budget = false;
             if id > self.frontier {
                 self.gaps.push(Gap {
                     first: self.frontier,
@@ -186,6 +204,42 @@ impl ResendState {
             }
         }
         Some(gap)
+    }
+
+    /// The block seems to have been sent whole, up to its trailer, packet
+    /// `last`: what has not been seen of it is missing, and due since `due`.
+    ///
+    /// Not if that is more than what is left of the block's `budget`. It could
+    /// not be asked for, and if the camera has only paused, the budget is
+    /// needed for a packet lost later.
+    pub(super) fn sent_through(&mut self, last: u32, due: Instant, now: Instant, budget: u64) {
+        if last < self.frontier {
+            return;
+        }
+        let gap = Gap {
+            first: self.frontier,
+            last,
+            requests: 0,
+            due: Some(due),
+            awaited_until: None,
+        };
+        // The gaps not asked for yet, and those due again, need their share.
+        let waiting = self
+            .gaps
+            .iter()
+            .filter(|gap| gap.requests == 0 || gap.due.is_some_and(|due| due <= now));
+        let taken = self.asked + waiting.map(Gap::len).sum::<u64>();
+        self.end_beyond_budget = taken + gap.len() > budget;
+        if !self.end_beyond_budget {
+            self.gaps.push(gap);
+            self.frontier = last.saturating_add(1);
+        }
+    }
+
+    /// Whether the block's end was not asked for because of the budget, and the
+    /// block has not been counted for its budget yet.
+    pub(super) fn lost_to_the_budget(&self) -> bool {
+        self.end_beyond_budget && !self.spent
     }
 
     /// The trailer, packet `id`, arrived: nothing beyond it belongs to the
@@ -281,11 +335,11 @@ impl ResendState {
         if self.spent {
             return done;
         }
-        let budget = (packets as f64 * config.budget).ceil() as u64;
+        let budget = config.allowed(packets);
         for gap in &mut self.gaps {
-            if !gap.due.is_some_and(|due| due <= now) {
+            let Some(due) = gap.due.filter(|due| *due <= now) else {
                 continue;
-            }
+            };
             let len = gap.len();
             if self.asked + len > budget {
                 self.spent = true;
@@ -297,7 +351,10 @@ impl ResendState {
                 done.newly_requested += len;
             }
             gap.requests += 1;
-            let next = now + config.retry_interval;
+            // Counted from when this one was due: had it waited, for a new block
+            // or a late poll, the next ones would come too late as well. But two
+            // never follow each other closely.
+            let next = (due + config.retry_interval).max(now + config.retry_interval / 2);
             gap.due = (gap.requests < config.max_requests).then_some(next);
             gap.awaited_until = Some(next);
             out.push(ResendRequest {
@@ -443,6 +500,26 @@ mod tests {
         assert!(state.arrived(4, t0 + 23 * MS, DEFAULT_RESEND_DELAY));
     }
 
+    /// A request can come late: it waits for a new block, or for the next look
+    /// at the gaps. The one after it keeps to the schedule, but leaves the first
+    /// at least half the interval for its answer.
+    #[test]
+    fn a_late_request_keeps_the_schedule() {
+        for (late, next) in [(2, 22), (4, 22), (12, 22), (13, 23), (50, 60)] {
+            let t0 = Instant::now();
+            let mut state = ResendState::default();
+            state.arrived(0, t0, 2 * MS);
+            state.arrived(2, t0, 2 * MS);
+            let mut asked = Vec::new();
+            for ms in late..late + 40 {
+                let mut out = Vec::new();
+                state.due(t0 + ms * MS, &config(), 40, (1, false), &mut out);
+                asked.extend(out.iter().map(|_| ms));
+            }
+            assert_eq!(asked[..2], [late, next], "first asked for after {late} ms");
+        }
+    }
+
     /// Each gap is asked for at most three times, 20 ms apart.
     #[test]
     fn a_gap_is_asked_for_three_times_at_most() {
@@ -547,5 +624,40 @@ mod tests {
         state.trailer(5);
         assert_eq!(state.frontier(), 6);
         assert_eq!(due(&mut state, t0 + 2 * MS, 100), vec![(1, 4)]);
+    }
+
+    /// The end of a block leaves every gap that waits for its first request its
+    /// share of the budget, also one that is not due yet because the delay was
+    /// longer when it opened. Ten packets may be asked for here.
+    #[test]
+    fn the_end_leaves_an_earlier_gap_its_share_of_the_budget() {
+        let t0 = Instant::now();
+        for (last, opened) in [(38, true), (39, false)] {
+            let mut state = ResendState::default();
+            for id in (0..20).chain(21..30) {
+                state.arrived(id, t0, 60 * MS);
+            }
+            state.sent_through(last, t0 + 3 * MS, t0 + 3 * MS, 10);
+            assert_eq!(state.frontier() > last, opened, "packets 30 to {last}");
+        }
+    }
+
+    /// A gap that has had its last request needs no more: three of the ten
+    /// packets were asked for here, and the end can have the other seven.
+    #[test]
+    fn the_end_gets_the_budget_a_gap_no_longer_needs() {
+        let t0 = Instant::now();
+        for (last, opened) in [(36, true), (37, false)] {
+            let mut state = ResendState::default();
+            for id in (0..20).chain(21..30) {
+                state.arrived(id, t0, DEFAULT_RESEND_DELAY);
+            }
+            for retry in 0..3 {
+                let at = t0 + (2 + 20 * retry) * MS;
+                assert_eq!(due(&mut state, at, 40), vec![(20, 20)]);
+            }
+            state.sent_through(last, t0 + 100 * MS, t0 + 100 * MS, 10);
+            assert_eq!(state.frontier() > last, opened, "packets 30 to {last}");
+        }
     }
 }

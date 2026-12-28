@@ -14,7 +14,7 @@ release opens with what to read before upgrading.
 
 - **`Mono10p` and `Mono12p` images, and their Bayer counterparts, unpack two to
   eight times faster.** A 2048 × 1536 image in `Mono12p` takes 2 ms instead of 9
-  ([#PR]).
+  ([#276]).
 
 ### Fixed
 
@@ -33,6 +33,7 @@ release opens with what to read before upgrading.
   incomplete, and the packet is asked for again with resend on ([#269]).
 
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
+[#276]: https://github.com/VitalyVorobyev/viva-genicam/pull/276
 
 ## Releases
 

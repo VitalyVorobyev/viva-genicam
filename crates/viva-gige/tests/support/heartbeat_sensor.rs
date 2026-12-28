@@ -11,8 +11,14 @@ use tokio::time::{self, Instant};
 pub(crate) const SLOW_REGISTER: u32 = 0x2000;
 pub(crate) const NEXT_REGISTER: u32 = 0x2004;
 pub(crate) const VALUE: u32 = 0xcafe_babe;
-pub(crate) const HEARTBEAT_MS: u32 = 300;
-pub(crate) const REPLY_DELAY: Duration = Duration::from_millis(900);
+/// Far longer than the tests' keepalive period of 75 ms, so that a busy CI
+/// runner can stop the process for most of a second and lose no control.
+pub(crate) const HEARTBEAT_MS: u32 = 1000;
+/// Longer than [`HEARTBEAT_MS`], or control would outlast the wait without a
+/// heartbeat, and shorter than the tests' control timeout of 2 s.
+pub(crate) const REPLY_DELAY: Duration = Duration::from_millis(1500);
+/// What a `PENDING_ACK` announces: longer than [`REPLY_DELAY`].
+const PENDING_TIMEOUT_MS: u16 = 3000;
 
 #[derive(Debug)]
 pub(crate) struct Observations {
@@ -122,7 +128,8 @@ pub(crate) async fn start(
                             reply_deadline = Some(Instant::now() + REPLY_DELAY);
                             if pending_ack {
                                 // GVCP PENDING_ACK: reserved u16, timeout u16.
-                                let pending = [0, 0, 0, 0x89, 0, 4, buffer[6], buffer[7], 0, 0, 0x05, 0xdc];
+                                let [high, low] = PENDING_TIMEOUT_MS.to_be_bytes();
+                                let pending = [0, 0, 0, 0x89, 0, 4, buffer[6], buffer[7], 0, 0, high, low];
                                 socket.send_to(&pending, peer).await.unwrap();
                             }
                         }

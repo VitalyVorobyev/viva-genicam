@@ -347,15 +347,16 @@ impl BlockInFlight {
     }
 
     /// The trailer's packet id, once the block seems to have been sent whole
-    /// and its trailer has not come: its last data packet is in, a newer block
-    /// has started (`newest` is its id), or the camera has stopped sending.
+    /// and its trailer has not come, and since when it does: its last data packet
+    /// is in, a newer block has started (`newest` is its id and start), or the
+    /// camera has stopped sending.
     fn lost_trailer(
         &self,
-        newest: u64,
+        newest: (u64, Instant),
         now: Instant,
         stride: usize,
         config: &AssemblyConfig,
-    ) -> Option<u32> {
+    ) -> Option<(u32, Instant)> {
         if self.trailer.is_some() || self.before_restart {
             return None;
         }
@@ -370,23 +371,26 @@ impl BlockInFlight {
             return None;
         }
         let delay = config.resend.delay;
-        let quiet = if self.block_id != newest || self.highest_payload_id == data_packets {
+        let since = if self.highest_payload_id == data_packets {
+            self.last_packet + delay
+        } else if self.block_id != newest.0 {
             // Blocks may arrive interleaved, so an older one must be quiet too.
-            delay
+            newest.1.max(self.last_packet + delay)
         } else if self.any_payload {
             // Half the timeout leaves time to ask again.
-            delay.max(config.block_timeout / 2)
+            self.last_packet + delay.max(config.block_timeout / 2)
         } else {
             // After a leader alone the data may still be far off (see `poll`).
             return None;
         };
-        if now.saturating_duration_since(self.last_packet) < quiet {
+        if now < since {
             return None;
         }
         let next = data_packets.checked_add(1)?;
         // The data may end with an empty packet, and the trailer then follows
         // that one (SR-35).
-        next.checked_add(u32::from(self.empty == Some(next)))
+        let trailer = next.checked_add(u32::from(self.empty == Some(next)))?;
+        Some((trailer, since))
     }
 }
 
@@ -703,10 +707,12 @@ impl Assembler {
             return;
         }
         let packet_size = self.config.packet_size;
-        let newest = self.in_flight.back().map_or(0, |block| block.block_id);
+        let Some(newest) = self.in_flight.back().map(|b| (b.block_id, b.first_packet)) else {
+            return;
+        };
         let starting = self.newest_is_starting(now);
         for block in self.in_flight.iter_mut() {
-            if block.resolved.is_some() || (starting && block.block_id != newest) {
+            if block.resolved.is_some() || (starting && block.block_id != newest.0) {
                 continue;
             }
             let last_data_packet = block.last_data_packet();
@@ -727,11 +733,11 @@ impl Assembler {
                 None if !block.buffer.is_empty() => block.buffer.len().div_ceil(stride) as u64 + 2,
                 None => u64::from(resend.frontier()) + 1,
             };
-            if let Some(trailer) = lost_trailer {
+            if let Some((trailer, since)) = lost_trailer {
                 // Ids 0 to the trailer's: a stale `PayloadSize` can make the buffer
                 // larger than the block.
                 packets = packets.min(u64::from(trailer)) + 1;
-                resend.sent_through(trailer, now, config.allowed(packets));
+                resend.sent_through(trailer, since, now, config.allowed(packets));
             }
             let done = resend.due(
                 now,
@@ -3148,6 +3154,31 @@ mod tests {
             asked.extend(due(&mut asm, t0 + us(now)).iter().map(|r| (r.first, now)));
         }
         assert_eq!(asked, vec![(12, 22_600), (12, 40_900), (12, 60_900)]);
+    }
+
+    /// The same for a missing end, which is due once a newer block shows that it is
+    /// missing.
+    #[test]
+    fn a_request_for_an_end_that_waited_does_not_put_off_the_next() {
+        let us = Duration::from_micros;
+        // The last packet comes at 18.9 ms and block 6 starts at 20.6 or at 30.
+        for (starts, asks) in [
+            (20_600, [21_500, 40_900, 60_900]),
+            (30_000, [32_000, 50_000, 70_000]),
+        ] {
+            let (mut asm, _) = resend_assembler();
+            let (sent, end) = without_end(5, 2);
+            let t0 = Instant::now();
+            feed(&mut asm, &sent, t0 + us(18_900));
+            let mut asked = Vec::new();
+            for now in (18_900..80_000).step_by(100) {
+                if now == starts {
+                    feed(&mut asm, &next_leader(6), t0 + us(now));
+                }
+                asked.extend(due(&mut asm, t0 + us(now)).iter().map(|r| (r.first, now)));
+            }
+            assert_eq!(asked, asks.map(|at| (end[0].packet_id, at)), "at {starts}");
+        }
     }
 
     /// The last block before a pause has no newer one after it: half the block

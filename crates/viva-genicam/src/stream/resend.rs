@@ -188,12 +188,12 @@ impl ResendState {
     }
 
     /// The block seems to have been sent whole, up to its trailer, packet
-    /// `last`: what has not been seen of it is missing.
+    /// `last`: what has not been seen of it is missing, and due since `due`.
     ///
     /// Not if that is more than what is left of the block's `budget`. It could
     /// not be asked for, and if the camera has only paused, the budget is
     /// needed for a packet lost later.
-    pub(super) fn sent_through(&mut self, last: u32, now: Instant, budget: u64) {
+    pub(super) fn sent_through(&mut self, last: u32, due: Instant, now: Instant, budget: u64) {
         if last < self.frontier {
             return;
         }
@@ -201,7 +201,7 @@ impl ResendState {
             first: self.frontier,
             last,
             requests: 0,
-            due: Some(now),
+            due: Some(due),
         };
         // The gaps not asked for yet, and those due again, need their share.
         let waiting = self
@@ -615,7 +615,7 @@ mod tests {
             for id in (0..20).chain(21..30) {
                 state.arrived(id, t0, 60 * MS);
             }
-            state.sent_through(last, t0 + 3 * MS, 10);
+            state.sent_through(last, t0 + 3 * MS, t0 + 3 * MS, 10);
             assert_eq!(state.frontier() > last, opened, "packets 30 to {last}");
         }
     }
@@ -634,7 +634,7 @@ mod tests {
                 let at = t0 + (2 + 20 * retry) * MS;
                 assert_eq!(due(&mut state, at, 40), vec![(20, 20)]);
             }
-            state.sent_through(last, t0 + 100 * MS, 10);
+            state.sent_through(last, t0 + 100 * MS, t0 + 100 * MS, 10);
             assert_eq!(state.frontier() > last, opened, "packets 30 to {last}");
         }
     }

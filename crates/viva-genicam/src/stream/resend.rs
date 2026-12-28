@@ -17,8 +17,8 @@
 //!   ([`ResendState::beyond_trailer`]).
 //! - **New blocks.** The assembler does not ask for an older block's packets
 //!   while a new one is younger than [`ResendConfig::delay`], or than half the
-//!   time between the last two: some cameras do not take a request well while
-//!   they start a block.
+//!   time between the last two, unless its trailer is in: some cameras do not
+//!   take a request well while they start a block.
 //! - **Ranges.** A gap is one contiguous run of missing ids and goes out as one
 //!   request. A packet that arrives inside a gap splits it.
 //! - **Retries.** A gap still open is asked for again every

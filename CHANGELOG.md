@@ -36,6 +36,9 @@ release opens with what to read before upgrading.
   with an empty data packet.** 0.14.0 reported it incomplete. The trailer must
   give the number of lines. Where the size of a frame is not known, an empty
   packet still counts as lost data, as in 0.14.0 ([#269]).
+- **Packets lost at the end of a frame are asked for again**, the trailer
+  included. Nothing after them in the frame showed that they were missing, so
+  it ended as `TrailerMissing` without a request ([#272]).
 - **The packet-size probe settles on a multiple of 4 bytes.** It could end at a
   size such as 6639, for example when a test packet was lost. A FLIR Blackfly S
   then sends shifted image data once it has sent a packet again, and the frame
@@ -43,6 +46,7 @@ release opens with what to read before upgrading.
   in the same way ([#273]).
 
 [#269]: https://github.com/VitalyVorobyev/viva-genicam/pull/269
+[#272]: https://github.com/VitalyVorobyev/viva-genicam/pull/272
 [#273]: https://github.com/VitalyVorobyev/viva-genicam/pull/273
 [#274]: https://github.com/VitalyVorobyev/viva-genicam/pull/274
 [#276]: https://github.com/VitalyVorobyev/viva-genicam/pull/276

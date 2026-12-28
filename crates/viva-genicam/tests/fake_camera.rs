@@ -2795,8 +2795,8 @@ async fn frames_through(
     frames
 }
 
-/// SR-04: the fake drops packets in flight — a leader, a last data packet, a
-/// run of three — and keeps them; the stream asks for each, in the
+/// SR-04: the fake drops packets in flight — a trailer, a leader, a last data
+/// packet, a run of three — and keeps them; the stream asks for each, in the
 /// specification's layout, and every frame completes.
 #[tokio::test]
 async fn test_resend_recovers_every_scripted_drop() {
@@ -2806,6 +2806,10 @@ async fn test_resend_recovers_every_scripted_drop() {
         .step(ScriptStep::Drop {
             block: 2,
             packet: 5,
+        })
+        .step(ScriptStep::Drop {
+            block: 2,
+            packet: 211,
         })
         .step(ScriptStep::Drop {
             block: 3,
@@ -2827,10 +2831,13 @@ async fn test_resend_recovers_every_scripted_drop() {
             block: 4,
             packet: 52,
         });
-    let cam = common::TestCamera::start_with(move |b| b.packet_script(script.clone())).await;
+    // A lost trailer shows once the next block starts. Slow frames and a long
+    // timeout leave a busy machine time to send it again.
+    let cam = common::TestCamera::start_with(move |b| b.fps(5).packet_script(script.clone())).await;
     let device_info = discover_fake().await;
     let (mut frame_stream, camera) = setup_stream(&device_info).await;
     assert!(frame_stream.resend_enabled(), "the fake advertises resend");
+    frame_stream.set_block_timeout(Duration::from_secs(1));
     start_acquisition(&camera).await;
     let frames = frames_through(&mut frame_stream, 5).await;
     stop_acquisition(&camera).await;
@@ -2846,13 +2853,13 @@ async fn test_resend_recovers_every_scripted_drop() {
     assert_eq!(stats.frames_incomplete, 0, "{stats:?}");
     assert_eq!(
         (stats.resend_requested, stats.resend_recovered),
-        (6, 6),
+        (7, 7),
         "{stats:?}"
     );
     let device = cam.fake().resends();
-    // One request per range: block 2's packet, block 3's two, block 4's run.
-    assert!(device.requests >= 4, "{device:?}");
-    assert!(device.packets_resent >= 6, "{device:?}");
+    // One request per range: block 2's two, block 3's two, block 4's run.
+    assert!(device.requests >= 5, "{device:?}");
+    assert!(device.packets_resent >= 7, "{device:?}");
 
     drop(frame_stream);
     drop(camera);

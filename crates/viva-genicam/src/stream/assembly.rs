@@ -371,14 +371,16 @@ impl BlockInFlight {
             return None;
         }
         let delay = config.resend.delay;
+        // `None` where the caller set more than can be added: then never.
+        let quiet_for = |wait| self.last_packet.checked_add(wait);
         let since = if self.highest_payload_id == data_packets {
-            self.last_packet + delay
+            quiet_for(delay)?
         } else if self.block_id != newest.0 {
             // Blocks may arrive interleaved, so an older one must be quiet too.
-            newest.1.max(self.last_packet + delay)
+            newest.1.max(quiet_for(delay)?)
         } else if self.any_payload {
             // Half the timeout leaves time to ask again.
-            self.last_packet + delay.max(config.block_timeout / 2)
+            quiet_for(delay.max(config.block_timeout / 2))?
         } else {
             // After a leader alone the data may still be far off (see `poll`).
             return None;
@@ -3178,6 +3180,23 @@ mod tests {
                 asked.extend(due(&mut asm, t0 + us(now)).iter().map(|r| (r.first, now)));
             }
             assert_eq!(asked, asks.map(|at| (end[0].packet_id, at)), "at {starts}");
+        }
+    }
+
+    /// `set_resend_delay` takes any duration.
+    #[test]
+    fn an_endless_resend_delay_asks_for_no_end() {
+        for lost in [1, 2] {
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.resend.delay = Duration::MAX;
+            asm.set_config(config);
+            let (sent, _) = without_end(5, lost);
+            let t0 = Instant::now();
+            feed(&mut asm, &sent, t0);
+            assert!(due(&mut asm, t0 + 60 * MS).is_empty());
+            feed(&mut asm, &next_leader(6), t0 + 60 * MS);
+            assert!(due(&mut asm, t0 + 70 * MS).is_empty());
         }
     }
 

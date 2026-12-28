@@ -290,6 +290,12 @@ cameras that do not implement the mechanism are not walked down to 1500.
 `StreamOptions::probe(false)` (Python: `probe=False`) turns it off and makes
 preserve literal.
 
+The probe settles on a **multiple of 4** bytes, and auto starts from one. If you
+turn the probe off, choose a multiple of 4 yourself: at other sizes a FLIR
+Blackfly S sends shifted images once it has had to send a packet again, and the
+frames still count as complete
+([#271](https://github.com/VitalyVorobyev/viva-genicam/issues/271)).
+
 Cameras **clamp** a packet size they cannot honour, and the write succeeds when
 they do — nothing on the wire distinguishes "accepted" from "accepted and
 reduced". The library reads `GevSCPSPacketSize` back after writing it and

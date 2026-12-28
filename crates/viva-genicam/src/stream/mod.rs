@@ -361,6 +361,20 @@ async fn configure_packet_size(
 /// no negotiation can rescue.
 const PROBE_FLOOR: u32 = 1500;
 
+/// The sizes the library picks itself are multiples of this many bytes.
+///
+/// A FLIR Blackfly S (BFS-PGE-31S4M, firmware 2201.0.192.0) takes any
+/// `GevSCPSPacketSize` and declares an increment of 1. But after it has sent a
+/// packet again, it goes on with the frame at a multiple of 4 bytes. With any
+/// other packet size the rest of the image is then shifted by 1 to 3 bytes, and
+/// nothing in its packets says so: the frame counts as complete.
+const PACKET_SIZE_STEP: u32 = 4;
+
+/// The largest size up to `size` that is a multiple of [`PACKET_SIZE_STEP`].
+fn whole_steps(size: u32) -> u32 {
+    size - size % PACKET_SIZE_STEP
+}
+
 /// The IPv4 and UDP headers a `GevSCPSPacketSize` counts.
 const IPV4_UDP_HEADERS: usize = 20 + 8;
 
@@ -387,7 +401,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// us downwards.
 ///
 /// The probe never increases the size, so an explicitly configured
-/// `--packet-size` is still a ceiling.
+/// `--packet-size` is still a ceiling. What it settles on is a multiple of
+/// [`PACKET_SIZE_STEP`].
 ///
 /// **Probing is destructive, so the answer has to be written back.** Asking for
 /// a test packet *is* a write to `GevSCPSPacketSize` — there is no separate
@@ -461,21 +476,22 @@ async fn probe_path_ceiling(
         return Ok(requested);
     }
 
-    if test_packet_arrives(device, channel, socket, requested).await? {
+    let largest = whole_steps(requested);
+    if test_packet_arrives(device, channel, socket, largest).await? {
         debug!(
             channel,
-            packet_size = requested,
+            packet_size = largest,
             "path carries the requested GVSP packet size"
         );
-        return Ok(requested);
+        return Ok(largest);
     }
 
-    // Known good at `lo`, known bad at `hi`. Bisect to the byte: the boundary
-    // is a frame ceiling, not a round number, and landing one byte below it is
-    // the difference between a working jumbo link and 1500.
-    let (mut lo, mut hi) = (PROBE_FLOOR, requested);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
+    // Known good at `lo`, known bad at `hi`. Bisect to the step: the boundary
+    // is a frame ceiling, not a round number, and landing just below it is the
+    // difference between a working jumbo link and 1500.
+    let (mut lo, mut hi) = (PROBE_FLOOR, largest);
+    while hi - lo > PACKET_SIZE_STEP {
+        let mid = whole_steps(lo + (hi - lo) / 2);
         if test_packet_arrives(device, channel, socket, mid).await? {
             lo = mid;
         } else {
@@ -677,6 +693,10 @@ impl<'a> StreamBuilder<'a> {
     }
 
     /// Write this GVSP packet size (a ceiling for the path probe).
+    ///
+    /// Use a multiple of 4. A FLIR Blackfly S takes other sizes too, but with
+    /// them it sends shifted data once a packet had to be sent again, and the
+    /// frame counts as complete.
     pub fn packet_size(mut self, size: u32) -> Self {
         self.packet_size_mode = PacketSizeMode::Explicit(size);
         self
@@ -813,7 +833,7 @@ impl<'a> StreamBuilder<'a> {
                 );
                 (current, false)
             }
-            PacketSizeMode::Auto => (viva_gige::best_packet_size(mtu), true),
+            PacketSizeMode::Auto => (whole_steps(viva_gige::best_packet_size(mtu)), true),
             PacketSizeMode::Explicit(size) => (size, true),
         };
 

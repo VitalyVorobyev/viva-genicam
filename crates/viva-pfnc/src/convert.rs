@@ -684,21 +684,11 @@ fn unpack_append(single: Single, pixels: usize, src: &[u8], out: &mut Vec<u16>) 
                     .map(|pair| u16::from_le_bytes(*pair)),
             );
         }
-        Packing::Lsb => {
-            let bits = u32::from(single.bits);
-            let mask = (1u32 << bits) - 1;
-            let (mut acc, mut held) = (0u32, 0u32);
-            let mut bytes = src.iter();
-            for _ in 0..pixels {
-                while held < bits {
-                    acc |= u32::from(bytes.next().copied().unwrap_or(0)) << held;
-                    held += 8;
-                }
-                out.push((acc & mask) as u16);
-                acc >>= bits;
-                held -= bits;
-            }
-        }
+        Packing::Lsb => match single.bits {
+            10 => unpack_lsb::<10>(pixels, src, out),
+            12 => unpack_lsb::<12>(pixels, src, out),
+            bits => unreachable!("`layout` gives no lsb-packed format of {bits} bits"),
+        },
         Packing::Gige => {
             let shift = single.bits - 8;
             let mask = (1u16 << shift) - 1;
@@ -716,6 +706,22 @@ fn unpack_append(single: Single, pixels: usize, src: &[u8], out: &mut Vec<u16>) 
             out.truncate(start + pixels);
         }
     }
+}
+
+/// Append `pixels` samples of `BITS` bits, 10 or 12, from an lsb-first bit
+/// stream. Eight of them fill `BITS` bytes, and each lies within two bytes.
+fn unpack_lsb<const BITS: usize>(pixels: usize, src: &[u8], out: &mut Vec<u16>) {
+    let sample = |bytes: &[u8], index: usize| {
+        let bit = index * BITS;
+        let two = u16::from_le_bytes([bytes[bit / 8], bytes[bit / 8 + 1]]);
+        (two >> (bit % 8)) & ((1 << BITS) - 1)
+    };
+    let (whole, rest) = src.split_at(pixels / 8 * BITS);
+    // Blocks of a known size, and a known count of them, need no check for each
+    // sample.
+    let blocks = whole.as_chunks::<BITS>().0.iter();
+    out.extend(blocks.flat_map(|block| core::array::from_fn::<_, 8, _>(|i| sample(block, i))));
+    out.extend((0..pixels % 8).map(|i| sample(rest, i)));
 }
 
 /// A sample's top eight bits.
@@ -892,6 +898,26 @@ mod tests {
         let bytes = [0xBC, 0x3A, 0x12];
         assert_eq!(unpack(P::Mono12p, 2, 1, &bytes), [0xABC, 0x123]);
         assert_eq!(unpack(P::BayerGB12p, 2, 1, &bytes), [0xABC, 0x123]);
+    }
+
+    /// Eight samples are read at a time, and what is left one by one: every
+    /// count up to five blocks, against a reading bit by bit, from no more
+    /// bytes than the samples fill.
+    #[test]
+    fn lsb_packed_samples_are_right_at_every_place() {
+        let src: Vec<u8> = (0..60u32)
+            .map(|i| (i * i * 37 + i * 11 + 5) as u8)
+            .collect();
+        let bit = |at: usize| u16::from(src[at / 8] >> (at % 8) & 1);
+        for (format, bits) in [(P::Mono10p, 10), (P::Mono12p, 12)] {
+            for pixels in 1..=40 {
+                let sample = |i: usize| (0..bits).map(|b| bit(i * bits + b) << b).sum();
+                let expected: Vec<u16> = (0..pixels).map(sample).collect();
+                let bytes = &src[..(pixels * bits).div_ceil(8)];
+                let samples = unpack(format, pixels as u32, 1, bytes);
+                assert_eq!(samples, expected, "{format}, {pixels} pixels");
+            }
+        }
     }
 
     /// GigE Vision 2.0 Mono12Packed, as Teledyne FLIR documents it (the GigE

@@ -178,4 +178,5 @@ eight that are not (1501 to 8999). Without a resend, no frame is wrong.
 So every size the library picks itself is a multiple of 4: what the probe
 settles on, also where it keeps the size the camera held, and the interface's
 MTU with `--auto` (an MTU of 1450 or 8950 is not one). That costs at most 3 bytes
-a packet. A size the caller sets and nothing probes stands as it is.
+a packet. A size the caller sets and nothing probes stands as it is, and so does
+any size on a device that answers no test packet.

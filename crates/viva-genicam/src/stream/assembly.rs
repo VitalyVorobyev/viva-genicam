@@ -65,6 +65,22 @@ pub(crate) const MAX_IN_FLIGHT: usize = 3;
 /// packet (`arvgvstream.c`, `_check_frame_completion`) — corroboration only.
 pub(crate) const DEFAULT_BLOCK_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// A camera from which nothing comes for this long has stopped sending. With many
+/// packets lost, a shorter silence says little.
+const PAUSE: Duration = Duration::from_millis(5);
+
+/// How long before the end of its block a leader is last asked for. With up to
+/// [`LEADER_QUEUE`] packets waiting, two BFS-PGE-31S4M that were sending at 45 MB/s answered
+/// 99% of the requests within 5 ms; the slowest of 247,000 answers took 11.
+const LEADER_ANSWER: Duration = Duration::from_millis(10);
+/// With more packets than this asked for and still to come, the answer can take longer:
+/// the camera answers one request after the other.
+const LEADER_QUEUE: u64 = 4;
+
+/// How long after the last packet of a block its leader is asked for. A BFS-PGE-31S4M
+/// has room for 16 blocks and a BFS-PGE-120S4M for 4, those still to be sent included.
+const LEADER_KEPT: Duration = Duration::from_millis(100);
+
 /// How far behind the newest block id a block may be and still count as late
 /// rather than as the camera restarting its count. aravis uses the same 100
 /// (`ARV_GV_STREAM_DISCARD_LATE_FRAME_THRESHOLD`).
@@ -231,6 +247,12 @@ struct BlockInFlight {
     /// Gaps to ask for, when resend is on and the block is assembled.
     resend: Option<ResendState>,
     first_packet: Instant,
+    /// The last data packet that came for the first time and was not asked for, and when.
+    streamed: (u32, Instant),
+    /// The first of these since the block started, or since the camera last made a pause.
+    resumed: (u32, Instant),
+    /// The camera made a pause before this block, so it had nothing left to send.
+    after_pause: bool,
     last_packet: Instant,
     leader: Option<LeaderInfo>,
     leader_payload_type: Option<u16>,
@@ -346,6 +368,39 @@ impl BlockInFlight {
         self.image_packets = image_packets(leader, lines, stride, config).unwrap_or(0);
     }
 
+    /// Whether the camera should still have this block, whose leader is missing, when it
+    /// gets to a request for that: it is sending the first half of the block, and will be
+    /// for a while, or has made pauses before the block and after its end.
+    fn is_kept(&self, now: Instant, stride: usize, waiting: u64) -> bool {
+        let Some(last) = self.last_data_packet().or_else(|| self.data_end(stride)) else {
+            return false;
+        };
+        // A block that goes on after its announced end is not over.
+        if self.trailer.is_some() || self.highest_payload_id == last {
+            // Where the camera sends without pauses, a silence means lost packets.
+            let silent = now.saturating_duration_since(self.last_packet);
+            return self.after_pause && silent >= PAUSE;
+        }
+        // The rest of the block follows at the pace of its last data packets.
+        let ((id, at), (from_id, from)) = (self.streamed, self.resumed);
+        let took = at.saturating_duration_since(from);
+        let steps = id.saturating_sub(from_id).max(1);
+        let rest = took.saturating_mul(last.saturating_sub(id)) / steps;
+        let since = now.saturating_duration_since(at);
+        let in_time = waiting <= LEADER_QUEUE && rest >= since + LEADER_ANSWER;
+        self.highest_payload_id <= last / 2 && in_time
+    }
+
+    /// The last data packet by what is known before the trailer: a short one ends the data
+    /// (SR-36), else the announced size tells. `None` if neither does.
+    fn data_end(&self, stride: usize) -> Option<u32> {
+        match self.short_packet {
+            Some((id, ..)) => Some(id),
+            None if self.announced == 0 => None,
+            None => u32::try_from(self.announced.div_ceil(stride)).ok(),
+        }
+    }
+
     /// The trailer's packet id, once the block seems to have been sent whole
     /// and its trailer has not come, and since when it does: its last data packet
     /// is in, a newer block has started (`newest` is its id and start), or the
@@ -360,13 +415,8 @@ impl BlockInFlight {
         if self.trailer.is_some() || self.before_restart {
             return None;
         }
-        // A short packet ends the data (SR-36). Without one, only the announced
-        // size tells where that is, and not if more than that has come.
-        let data_packets = match self.short_packet {
-            Some((id, ..)) => id,
-            None if self.announced == 0 => return None,
-            None => u32::try_from(self.announced.div_ceil(stride)).ok()?,
-        };
+        // The announced size tells nothing once more than that has come.
+        let data_packets = self.data_end(stride)?;
         if self.highest_payload_id > data_packets {
             return None;
         }
@@ -489,6 +539,10 @@ pub(crate) struct Assembler {
     buffers: Box<dyn BufferSource>,
     in_flight: VecDeque<BlockInFlight>,
     last_block_id: Option<u64>,
+    /// Whether the trailer of that block has come.
+    ended: bool,
+    /// When the last packet of any kind came.
+    last_packet: Option<Instant>,
     spare_bitmaps: Vec<PacketBitmap>,
     largest_estimate: usize,
     warned: Warned,
@@ -510,6 +564,8 @@ impl Assembler {
             buffers,
             in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT + 1),
             last_block_id: None,
+            ended: false,
+            last_packet: None,
             spare_bitmaps: Vec::new(),
             largest_estimate: 0,
             warned: Warned::default(),
@@ -544,6 +600,7 @@ impl Assembler {
     /// Take one datagram that arrived at `now`. Blocks that finish are
     /// appended to `out` in the order they started.
     pub(crate) fn ingest(&mut self, datagram: &[u8], now: Instant, out: &mut Vec<AssembledBlock>) {
+        let last_packet = self.last_packet.replace(now);
         // A camera that cannot resend a packet answers with a bare header, so
         // the status is read before anything else is parsed.
         if let Ok(header) = parse_header(datagram)
@@ -599,10 +656,11 @@ impl Assembler {
         }
 
         let is_leader = matches!(content, Content::Leader(_));
-        let Some(index) = self.admit(&header, is_leader, now, out) else {
+        let Some(index) = self.admit(&header, is_leader, last_packet, now, out) else {
             self.stats.record_ignored_packet(IgnoredPacket::Late);
             return;
         };
+        self.ended |= is_trailer && self.last_block_id == Some(header.block_id);
         let block = &mut self.in_flight[index];
         block.last_packet = now;
         match block.resolved {
@@ -637,9 +695,17 @@ impl Assembler {
     /// Tell the block's resend state that packet `id` arrived.
     fn track_arrival(&mut self, index: usize, id: u32, is_trailer: bool, now: Instant) {
         let delay = self.config.resend.delay;
-        let Some(resend) = self.in_flight[index].resend.as_mut() else {
+        let block = &mut self.in_flight[index];
+        let Some(resend) = block.resend.as_mut() else {
             return;
         };
+        // Neither an answer nor a duplicate shows how fast the camera sends.
+        if id >= resend.frontier() && !is_trailer {
+            if now.saturating_duration_since(block.streamed.1) >= PAUSE {
+                block.resumed = (id, now);
+            }
+            block.streamed = (id, now);
+        }
         if resend.arrived(id, now, delay) {
             self.stats.record_resend_recovered();
         }
@@ -702,8 +768,14 @@ impl Assembler {
         now.saturating_duration_since(newest) < self.config.resend.delay.min(apart / 2)
     }
 
-    /// Append the resend requests due at `now`, in block order.
-    pub(crate) fn resend_due(&mut self, now: Instant, out: &mut Vec<ResendRequest>) {
+    /// Append the resend requests due at `now`, in block order. A leader is only asked for
+    /// if `up_to_date`: whether everything that has arrived was read.
+    pub(crate) fn resend_due(
+        &mut self,
+        now: Instant,
+        up_to_date: impl Fn() -> bool,
+        out: &mut Vec<ResendRequest>,
+    ) {
         let config = self.config.resend;
         if !config.enabled {
             return;
@@ -713,6 +785,8 @@ impl Assembler {
             return;
         };
         let starting = self.newest_is_starting(now);
+        let states = self.in_flight.iter().filter_map(|b| b.resend.as_ref());
+        let mut waiting = states.map(ResendState::waiting).sum();
         for block in self.in_flight.iter_mut() {
             if block.resolved.is_some() || (starting && block.block_id != newest.0) {
                 continue;
@@ -725,9 +799,19 @@ impl Assembler {
             };
             let stride = payload_stride(packet_size, header_len).max(1);
             let lost_trailer = block.lost_trailer(newest, now, stride, &self.config);
+            // A Blackfly S that is asked for the leader of a block that it no longer has
+            // stops sending until its stream channel is closed.
+            let kept =
+                block.leader.is_none() && block.is_kept(now, stride, waiting) && up_to_date();
+            let silent = now.saturating_duration_since(block.last_packet);
+            let gone = block.block_id != newest.0 || (silent >= LEADER_KEPT && up_to_date());
             let Some(resend) = block.resend.as_mut() else {
                 continue;
             };
+            resend.hold_leader(!kept);
+            if gone {
+                resend.give_up_leader();
+            }
             // Leader, data packets and trailer: from the trailer once it has
             // come, else from the buffer, else from what has been seen.
             let mut packets = match last_data_packet {
@@ -748,6 +832,7 @@ impl Assembler {
                 (block.block_id, block.extended_ids),
                 out,
             );
+            waiting += done.newly_requested;
             if done.newly_requested > 0 {
                 self.stats.record_resend_requested(done.newly_requested);
             }
@@ -813,6 +898,7 @@ impl Assembler {
         &mut self,
         header: &GvspHeader,
         leader: bool,
+        last_packet: Option<Instant>,
         now: Instant,
         out: &mut Vec<AssembledBlock>,
     ) -> Option<usize> {
@@ -823,6 +909,13 @@ impl Assembler {
         {
             return Some(index);
         }
+        // The end of the last block, silence, the start of this one. Where one of the
+        // three is missing, packets may be lost, and the camera made no pause. The first
+        // block of a stream needs only its start: a stream that is opened on a camera
+        // that already runs mostly begins in the middle of a block.
+        let mut after_pause = header.packet_id <= 1
+            && last_packet
+                .is_none_or(|last| self.ended && now.saturating_duration_since(last) >= PAUSE);
         match classify(
             self.last_block_id,
             header.block_id,
@@ -838,6 +931,7 @@ impl Assembler {
                         "block ids skipped: blocks the camera sent that never arrived"
                     );
                     self.stats.record_missed_frames(missed);
+                    after_pause = false;
                 }
                 self.last_block_id = Some(header.block_id);
             }
@@ -858,6 +952,8 @@ impl Assembler {
                 }
             }
         }
+
+        self.ended = false;
 
         // The in-flight limit: the oldest block gives way, closed with
         // whatever it has.
@@ -880,6 +976,9 @@ impl Assembler {
             extended_ids: header.extended_ids,
             resend: self.config.resend.enabled.then(ResendState::default),
             first_packet: now,
+            streamed: (header.packet_id, now),
+            resumed: (header.packet_id, now),
+            after_pause,
             last_packet: now,
             leader: None,
             leader_payload_type: None,
@@ -1963,7 +2062,7 @@ mod tests {
 
     fn due(asm: &mut Assembler, at: Instant) -> Vec<ResendRequest> {
         let mut out = Vec::new();
-        asm.resend_due(at, &mut out);
+        asm.resend_due(at, || true, &mut out);
         out
     }
 
@@ -3200,6 +3299,402 @@ mod tests {
         }
     }
 
+    /// Blocks 5 to 7 of 40 data packets, sent one after the other without a pause, a
+    /// packet every `pace` microseconds. The first `lost` packets of block 5 never come.
+    /// Returns each request: when, and the block's id and packets it asks for.
+    fn ask_while_streaming(lost: usize, pace: u64) -> Vec<(Duration, u64, u32, u32)> {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        config.resend.retry_interval = 5 * MS;
+        config.resend.max_requests = 10;
+        asm.set_config(config);
+        let block = |id| block_datagrams(&spec(id, 216, 100), &image(21_600, 7));
+        let sent = [block(5), block(6), block(7)].concat();
+        assert_eq!(sent.len(), 3 * 42);
+        let t0 = Instant::now();
+        let mut asked = Vec::new();
+        for (n, datagram) in sent.iter().enumerate().skip(lost) {
+            let at = t0 + n as u32 * Duration::from_micros(pace);
+            feed(&mut asm, std::slice::from_ref(datagram), at);
+            let requests = due(&mut asm, at);
+            asked.extend(
+                requests
+                    .iter()
+                    .map(|r| (at - t0, r.block_id, r.first, r.last)),
+            );
+        }
+        asked
+    }
+
+    /// It is due 2 ms after the first data packet and every 5 ms from then on, but not in
+    /// the second half of a block. Nor when the block is over 10 ms later, as an answer
+    /// can take that long: then the camera may be past the block.
+    #[test]
+    fn a_leader_is_asked_for_only_early_in_its_own_block() {
+        let us = Duration::from_micros;
+        for (pace, at) in [
+            (1000, vec![3000, 8000, 13_000, 18_000]),
+            (500, vec![2500, 7500]),
+            (400, vec![2400]),
+            (250, vec![]),
+        ] {
+            let asked = ask_while_streaming(1, pace);
+            let expected: Vec<_> = at.iter().map(|at| (us(*at), 5, 0, 0)).collect();
+            assert_eq!(asked, expected, "a packet every {pace} us");
+        }
+    }
+
+    /// Data packets lost with the leader are asked for together with it, and still when it
+    /// no longer is.
+    #[test]
+    fn data_lost_with_a_leader_is_asked_for_without_it() {
+        let asked = ask_while_streaming(4, 500);
+        let asked: Vec<_> = asked.iter().map(|r| (r.1, r.2, r.3)).collect();
+        let (early, late) = asked.split_at(2);
+        assert_eq!(early, [(5, 0, 3); 2]);
+        assert!(
+            !late.is_empty() && late.iter().all(|r| *r == (5, 1, 3)),
+            "{late:?}"
+        );
+    }
+
+    /// While packets wait to be read, the block may already be over. What was lost with the
+    /// leader is asked for all the same.
+    #[test]
+    fn a_leader_is_asked_for_once_all_that_came_is_read() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+        for n in 2..=8 {
+            feed(&mut asm, &datagrams[n..=n], t0 + (n as u32 - 2) * MS / 2);
+        }
+        for (ms, up_to_date, asked) in [(3, false, (1, 1)), (4, true, (0, 0))] {
+            let mut out = Vec::new();
+            asm.resend_due(t0 + ms * MS, || up_to_date, &mut out);
+            let requests: Vec<_> = out.iter().map(|r| (r.first, r.last)).collect();
+            assert_eq!(requests, [asked], "{ms} ms");
+        }
+    }
+
+    /// Block 4 has lost some data, and block 5 its leader. The data are asked for first, or
+    /// at the same time, and the camera answers in that order.
+    #[test]
+    fn a_leader_is_not_asked_for_behind_many_packets() {
+        for (lost, first, asked) in [(4, true, true), (5, true, false), (5, false, false)] {
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.payload_size = Some(21_600);
+            asm.set_config(config);
+            let t0 = Instant::now();
+            let block = |id| block_datagrams(&spec(id, 216, 100), &image(21_600, 7));
+            feed(&mut asm, &block(4)[..10], t0);
+            feed(&mut asm, &block(4)[10 + lost..], t0);
+            if first {
+                assert_eq!(due(&mut asm, t0 + 2 * MS).len(), 1);
+            }
+            for n in 1..=8 {
+                feed(&mut asm, &block(5)[n..=n], t0 + 5 * MS + n as u32 * MS / 2);
+            }
+            let requests = due(&mut asm, t0 + 9 * MS);
+            let leader = requests.iter().any(|r| (r.block_id, r.first) == (5, 0));
+            assert_eq!(leader, asked, "{lost} packets, {first}");
+        }
+    }
+
+    /// The receive thread was held up for 100 ms. What it reads then shows that the block
+    /// went on, so its leader is asked for in the pause after it.
+    #[test]
+    fn a_leader_is_not_given_up_while_packets_wait() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        config.block_timeout = 4 * LEADER_KEPT;
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+        feed(&mut asm, &datagrams[1..=1], t0);
+        let (late, mut out) = (t0 + LEADER_KEPT, Vec::new());
+        asm.resend_due(late, || false, &mut out);
+        assert!(out.is_empty());
+        feed(&mut asm, &datagrams[2..], late);
+        let asked = due(&mut asm, late + PAUSE);
+        assert_eq!((asked.len(), asked[0].first, asked[0].last), (1, 0, 0));
+    }
+
+    /// Of 40 data packets, one every 0.5 ms, 12 are in. The others take 14 ms, also when
+    /// they are not seen: after 4 ms of silence there are 10 left, and then too few.
+    #[test]
+    fn a_leader_has_less_time_after_a_silence() {
+        for (delay, asked) in [(9500, 1), (9600, 0)] {
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.payload_size = Some(21_600);
+            config.resend.delay = Duration::from_micros(delay);
+            asm.set_config(config);
+            let t0 = Instant::now();
+            let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+            for n in 1..=12 {
+                feed(&mut asm, &datagrams[n..=n], t0 + (n as u32 - 1) * MS / 2);
+            }
+            let at = t0 + config.resend.delay;
+            assert_eq!(due(&mut asm, at).len(), asked, "{delay} us");
+        }
+    }
+
+    /// Of 40 data packets, one every 0.2 ms, 1 and 3 to 8 come, and 2 when it was asked
+    /// for. The block is over after 8 ms, so there is no time for the leader.
+    #[test]
+    fn a_packet_sent_again_makes_no_time_for_a_leader() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+        for n in [1, 3, 4, 5, 6, 7, 8] {
+            feed(&mut asm, &datagrams[n..=n], t0 + n as u32 * MS / 5);
+        }
+        let asked = due(&mut asm, t0 + 3 * MS);
+        assert_eq!((asked.len(), asked[0].first, asked[0].last), (1, 2, 2));
+        // Then comes the answer, and a duplicate of the last packet.
+        for (ms, packet) in [(4, 2), (5, 8), (6, 8)] {
+            feed(&mut asm, &datagrams[packet..=packet], t0 + ms * MS);
+            assert!(due(&mut asm, t0 + ms * MS).is_empty(), "{ms} ms");
+        }
+    }
+
+    /// The camera pauses after packet 1 and then sends a packet every 0.1 ms. The pause is
+    /// no sign of a slow camera: 4 ms later the block is over.
+    #[test]
+    fn a_pause_early_in_a_block_makes_no_time_for_a_leader() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+        feed(&mut asm, &datagrams[1..=1], t0);
+        assert!(due(&mut asm, t0 + 5 * MS).is_empty());
+        for n in 2..=40 {
+            let at = t0 + 20 * MS + n as u32 * MS / 10;
+            feed(&mut asm, &datagrams[n..=n], at);
+            assert!(due(&mut asm, at).is_empty(), "packet {n}");
+        }
+    }
+
+    /// `PayloadSize` stands for 40 data packets, but the second one is short, so it is the
+    /// last. The leader waits for the pause after it.
+    #[test]
+    fn a_short_packet_ends_the_block_for_its_leader() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        config.resend.budget = 1.0;
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 200, 4), &image(800, 7));
+        assert_eq!(datagrams.len(), 4);
+        feed(&mut asm, &datagrams[1..=1], t0);
+        feed(&mut asm, &datagrams[2..=2], t0 + 3 * MS);
+        let asked: Vec<_> = (3..12)
+            .flat_map(|ms| {
+                let requests = due(&mut asm, t0 + ms * MS);
+                requests.into_iter().map(move |r| (ms, r.first, r.last))
+            })
+            .collect();
+        assert_eq!(asked, [(5, 3, 3), (8, 0, 0)]);
+    }
+
+    /// Packets 1 to 8 came within 1.6 ms, and then nothing. Half a block timeout later the
+    /// rest is asked for. The first answer does not show that the camera is slow.
+    #[test]
+    fn an_answer_after_a_silence_makes_no_time_for_a_leader() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        config.resend.budget = 1.0;
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+        for n in 1..=8 {
+            feed(&mut asm, &datagrams[n..=n], t0 + n as u32 * MS / 5);
+        }
+        assert!(due(&mut asm, t0 + 20 * MS).is_empty());
+        let asked = due(&mut asm, t0 + 55 * MS);
+        assert_eq!((asked.len(), asked[0].first, asked[0].last), (1, 9, 41));
+        for n in 9..=20 {
+            let at = t0 + (47 + n as u32) * MS;
+            feed(&mut asm, &datagrams[n..=n], at);
+            assert!(due(&mut asm, at).iter().all(|r| r.first != 0), "packet {n}");
+        }
+    }
+
+    /// The leader of an older block is not asked for, so it takes nothing of the budget:
+    /// the end of the block needs all of it.
+    #[test]
+    fn a_leader_given_up_leaves_the_budget_to_the_others() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let block = |id| block_datagrams(&spec(id, 216, 100), &image(21_600, 7));
+        feed(&mut asm, &block(5)[1..=30], t0);
+        feed(&mut asm, &block(6)[..5], t0 + MS);
+        let asked = due(&mut asm, t0 + 4 * MS);
+        assert_eq!(config.resend.allowed(42), 11);
+        assert_eq!((asked.len(), asked[0].first, asked[0].last), (1, 31, 41));
+    }
+
+    /// Nothing came of block 5 but an empty packet, and the next block shows that all of
+    /// it is lost: the rest is asked for without the leader.
+    #[test]
+    fn the_leader_of_a_block_that_is_all_lost_is_not_asked_for() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        config.resend.budget = 1.0;
+        asm.set_config(config);
+        let block = |id| block_datagrams(&spec(id, 216, 100), &image(21_600, 7));
+        let mut empty = block(5)[7].clone();
+        empty.bytes.truncate(GVSP_HEADER_SIZE);
+        let t0 = Instant::now();
+        feed(&mut asm, &[empty], t0);
+        feed(&mut asm, &block(6)[..30], t0 + MS);
+        let asked = (5..100).flat_map(|ms| due(&mut asm, t0 + ms * MS));
+        let asked: Vec<_> = asked.filter(|r| r.block_id == 5).collect();
+        assert!(!asked.is_empty());
+        assert!(
+            asked.iter().all(|r| (r.first, r.last) == (1, 41)),
+            "{asked:?}"
+        );
+    }
+
+    /// `PayloadSize` says 10 data packets, but the block has 40. A silence after packet 39
+    /// is not a pause after its end.
+    #[test]
+    fn a_block_longer_than_announced_is_not_over() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(5_400);
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+        let mut asked = Vec::new();
+        for n in 1..60 {
+            let at = t0 + n as u32 * 5 * MS / 2;
+            if n < 40 {
+                feed(&mut asm, &datagrams[n..=n], at);
+            }
+            let leaders = due(&mut asm, at).iter().filter(|r| r.first == 0).count();
+            asked.extend(std::iter::repeat_n(n, leaders));
+        }
+        assert_eq!(asked, [2], "with packet 2, the one after which it was due");
+    }
+
+    /// After the end of block 6 the camera is silent, and its leader is missing. That is
+    /// asked for if the camera was also silent before the block. In a stream without pauses,
+    /// or where that cannot be told, such a silence may mean that the next blocks are lost.
+    #[test]
+    fn a_leader_is_asked_for_in_a_pause_only_after_a_pause() {
+        let block = |id| block_datagrams(&spec(id, 216, 100), &image(21_600, 7));
+        let assembler = || {
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.payload_size = Some(21_600);
+            asm.set_config(config);
+            asm
+        };
+        let leaders_asked_for = |asm: &mut Assembler, id: u64, from: Instant| {
+            let requests = (0..20).flat_map(|ms| due(asm, from + ms * MS));
+            requests
+                .filter(|r| (r.block_id, r.first) == (id, 0))
+                .count()
+        };
+        // Packets of block 5, the silence after them, and which block comes from which
+        // packet on.
+        for (before, silent, id, from, asked) in [
+            (42, 5, 6, 1, 1),
+            (42, 4, 6, 1, 0),
+            (41, 5, 6, 1, 0),
+            (42, 5, 6, 2, 0),
+            (42, 5, 7, 1, 0),
+        ] {
+            let (mut asm, t0) = (assembler(), Instant::now());
+            feed(&mut asm, &block(5)[..before], t0);
+            // One that comes twice changes nothing.
+            feed(&mut asm, &block(5)[3..=3], t0);
+            let t1 = t0 + silent * MS;
+            feed(&mut asm, &block(id)[from..], t1);
+            let case = format!("{before} packets, {silent} ms, block {id} from {from}");
+            assert_eq!(leaders_asked_for(&mut asm, id, t1), asked, "{case}");
+        }
+        // The first block of the stream.
+        for (from, asked) in [(1, 1), (2, 0)] {
+            let (mut asm, t0) = (assembler(), Instant::now());
+            feed(&mut asm, &block(5)[from..], t0);
+            assert_eq!(leaders_asked_for(&mut asm, 5, t0), asked, "from {from}");
+        }
+        // Block 6 comes after a pause, but its end is lost.
+        let (mut asm, t0) = (assembler(), Instant::now());
+        feed(&mut asm, &block(5), t0);
+        feed(&mut asm, &block(6)[..41], t0 + PAUSE);
+        feed(&mut asm, &block(7)[1..], t0 + 2 * PAUSE);
+        assert_eq!(leaders_asked_for(&mut asm, 7, t0 + 2 * PAUSE), 0);
+    }
+
+    /// No other block follows, as with a trigger: the leader is asked for again.
+    #[test]
+    fn a_leader_is_asked_for_again_in_a_pause() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+        for n in 1..4 {
+            feed(&mut asm, &datagrams[n..=n], t0 + (n as u32 - 1) * MS / 2);
+        }
+        assert_eq!(due(&mut asm, t0 + 2 * MS).len(), 1);
+        feed(&mut asm, &datagrams[4..], t0 + 20 * MS);
+        assert!(due(&mut asm, t0 + 24 * MS).is_empty());
+        let asked = due(&mut asm, t0 + 25 * MS);
+        assert_eq!((asked.len(), asked[0].first, asked[0].last), (1, 0, 0));
+        let out = feed(&mut asm, &datagrams[..1], t0 + 26 * MS);
+        assert_eq!(out[0].status, FrameStatus::Complete);
+    }
+
+    /// In a silence in the middle of a block, the camera may be sending the next ones
+    /// unseen. The end of the block tells that it still has it. A leader that does not
+    /// come is asked for until the camera may have thrown the block away.
+    #[test]
+    fn a_leader_is_not_asked_for_while_its_block_may_be_gone() {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.payload_size = Some(21_600);
+        config.block_timeout = 400 * MS;
+        config.resend.max_requests = 100;
+        config.resend.retry_interval = 10 * MS;
+        config.resend.budget = 10.0;
+        asm.set_config(config);
+        let t0 = Instant::now();
+        let datagrams = block_datagrams(&spec(5, 216, 100), &image(21_600, 7));
+        feed(&mut asm, &datagrams[1..30], t0);
+        let mut leader = Vec::new();
+        for ms in 1..350 {
+            if ms == 60 {
+                feed(&mut asm, &datagrams[30..], t0 + ms * MS);
+            }
+            let asked = due(&mut asm, t0 + ms * MS);
+            leader.extend(asked.iter().filter(|r| r.first == 0).map(|_| ms));
+        }
+        assert_eq!(leader, [65, 70, 80, 90, 100, 110, 120, 130, 140, 150]);
+    }
+
     /// The last block before a pause has no newer one after it: half the block
     /// timeout without a packet stands in, which leaves time to ask again.
     #[test]
@@ -3261,7 +3756,8 @@ mod tests {
                 asked.contains(&(5, trailer - 2, trailer)),
                 "{payload_type:#06x}: {asked:?}"
             );
-            assert_eq!(asked.len(), 1 + first);
+            // The leader of an older block is not asked for.
+            assert_eq!(asked.len(), 1);
         }
     }
 

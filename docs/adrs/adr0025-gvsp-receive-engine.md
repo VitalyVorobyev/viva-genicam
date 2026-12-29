@@ -465,3 +465,45 @@ the block `Incomplete`. The cost falls on a camera that does end a block of
 unknown size with an empty packet. None has been seen (backlog SR-35), its frames
 would be marked `Incomplete` rather than silently short, and 0.14.0 treats them
 the same way.
+
+**2026-12-28 amendment (#278):** ask for a leader only while the camera should still
+have its block. Two FLIR Blackfly S models stop sending when they are asked for the
+leader of a block that they no longer have. A new acquisition or stream does not bring
+them back, only closing the stream channel (`GevSCPHostPort` 0) or the connection does.
+For a data packet or a trailer of such a block they answer `PACKET_UNAVAILABLE`
+(0x800C). One request is enough, without any loss: 9 of 9 runs.
+
+A BFS-PGE-31S4M (firmware 2201.0.192.0) has room for 16 blocks, a BFS-PGE-120S4M
+(firmware 2209.0.185.0) for 4, those still to be sent included. While a camera takes
+pictures as fast as it can send them, each packet sent again puts it further behind.
+Once all of its room is taken, a block is gone as soon as it has been sent. The second
+request for its leader, 20 ms after the first, then came while the next block was
+under way: with 10% of the stream packets dropped, repeated ones too, two BFS-PGE-31S4M
+stopped 14 times in 5,653 blocks.
+
+So a leader is asked for while the camera sends the first half of its block and has at
+least 10 ms to go. These are for the answer. A camera answers one request after the other,
+so no more than 4 other packets may be asked for and still to come. With up to 4 waiting,
+the two BFS-PGE-31S4M answered 99% of the requests within 5 ms while they were sending at
+45 MB/s, and the slowest of 247,000 answers took 11 ms. Other cameras may need more. An
+earlier form did not look at what was waiting. At full speed and with 10% loss, the
+cameras then stopped 15 times in 1,979 blocks of 960x720, which last 13 ms.
+
+The leader is also asked for in a pause, once nothing has come for 5 ms after the end of
+the block, if the camera had made such a pause before the block too, or if it is the
+first of the stream: then it had nothing left to send, and has room. Without that
+condition, a run of lost packets right after a block looks like a pause. With 10 ms of
+them after one block in five, the two cameras then stopped 4 times in 5,852 blocks, and
+35 times in 4,050 with larger limits. With both conditions they did not stop in these
+tests.
+
+100 ms after the last packet, or once a newer block has started, the leader is given up.
+All of this is decided only when everything that has arrived was read. An earlier form
+decided after each packet. With both cameras at full speed, more than their link carries,
+the receive thread fell behind at times and took the camera for slower than it was. The
+cameras then stopped 7 times in 20 seconds.
+
+The price, for every camera: with less than 5 ms between the blocks, a lost leader is
+asked for at most once if a block takes 12 to 44 ms, and not at all if it takes less. With
+pauses between them, a block of less than 12 ms stays incomplete if its first data packet
+is lost with the leader, because then it is not clear that there was a pause.

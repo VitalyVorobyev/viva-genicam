@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use super::resend::{ResendConfig, ResendRequest};
 use super::stats::{IgnoredPacket, StreamStatsAccumulator};
 use tracing::{debug, warn};
-use viva_gige::{DEFAULT_RCVBUF_BYTES, RecvBuffer};
+use viva_gige::{DEFAULT_RCVBUF_BYTES, RecvBuffer, wait_readable};
 
 use super::assembly::{
     AssembledBlock, Assembler, AssemblyConfig, DEFAULT_BLOCK_TIMEOUT, payload_stride,
@@ -48,7 +48,7 @@ impl ReceiveWait {
         match self {
             #[cfg(unix)]
             Self::SocketTimeout => socket.recv_from(buf),
-            Self::Readiness => match viva_gige::wait_readable(socket, TICK) {
+            Self::Readiness => match wait_readable(socket, TICK) {
                 Ok(true) => socket.recv_from(buf),
                 Ok(false) => Err(ErrorKind::WouldBlock.into()),
                 Err(err) => Err(err),
@@ -577,7 +577,9 @@ fn run(
         let now = Instant::now();
         assembler.poll(now, &mut done);
         if let Some((camera, channel)) = shared.resend_target() {
-            assembler.resend_due(now, &mut requests);
+            // After a delay of this thread, the camera is further on than what was read.
+            let up_to_date = || matches!(wait_readable(&socket, Duration::ZERO), Ok(false));
+            assembler.resend_due(now, up_to_date, &mut requests);
             for request in requests.drain(..) {
                 sender.send(&socket, camera, channel, &request);
             }
@@ -980,6 +982,71 @@ mod tests {
             assert_eq!(snapshot.packets_missing, 1); // The omitted trailer.
             assert!(snapshot.packets_ignored_foreign >= 100);
             assert_eq!(snapshot.packets_ignored_malformed, 0);
+        }
+    }
+
+    /// The thread is held up while the rest of a block arrives. The packet it reads next
+    /// makes the camera look slow, but the block is over.
+    #[test]
+    fn a_leader_is_not_asked_for_on_old_news() {
+        let camera = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        camera
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let SocketAddr::V4(control) = camera.local_addr().unwrap() else {
+            panic!("an IPv4 address");
+        };
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let destination = socket.local_addr().unwrap();
+        let receive_wait = configure_receive_wait(&socket).unwrap();
+        let shared = Arc::new(Shared::new());
+        shared.set_payload_size(Some(21_600));
+        shared.set_resend_target(Some((control, 0)));
+        let stats = StreamStatsAccumulator::new();
+        let (receiver_shared, receiver_stats) = (shared.clone(), stats.clone());
+        let receiver = thread::spawn(move || {
+            run(
+                socket,
+                576,
+                receiver_stats,
+                receiver_shared,
+                None,
+                receive_wait,
+            );
+        });
+        let _threads = ReceiveTestThreads {
+            shared: shared.clone(),
+            flood_stop: Arc::new(AtomicBool::new(false)),
+            receiver: Some(receiver),
+            flood: None,
+        };
+        let blocks = [1, 2].map(|id| {
+            let spec = viva_fake_gige::BlockSpec::image(id, 216, 100, viva_fake_gige::MONO8, 576);
+            viva_fake_gige::block_datagrams(&spec, &[42; 21_600])
+        });
+        let send = |packets: &[viva_fake_gige::Datagram]| {
+            for packet in packets {
+                camera.send_to(&packet.bytes, destination).unwrap();
+            }
+        };
+        let (trailer, block) = blocks[0].split_last().unwrap();
+        // The leader of block 2 is lost.
+        send(block);
+        let started = Instant::now();
+        send(&blocks[1][1..=1]);
+        let sent = block.len() as u64 + 1;
+        assert!(wait_until(|| stats.snapshot().packets_received == sent));
+        // Block 1 is whole now, and handing it over takes a while.
+        let held_up = shared.queue.lock();
+        send(std::slice::from_ref(trailer));
+        assert!(wait_until(|| stats.snapshot().packets_received == sent + 1));
+        send(&blocks[1][2..]);
+        thread::sleep(Duration::from_millis(3).saturating_sub(started.elapsed()));
+        drop(held_up);
+        let mut request = [0; 64];
+        while camera.recv_from(&mut request).is_ok() {
+            // The block's id, and the first packet asked for.
+            assert_ne!(request[10..16], [0, 2, 0, 0, 0, 0]);
         }
     }
 

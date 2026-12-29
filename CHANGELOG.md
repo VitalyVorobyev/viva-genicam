@@ -48,6 +48,11 @@ release opens with what to read before upgrading.
   with an empty data packet.** 0.14.0 reported it incomplete. The trailer must
   give the number of lines. Where the size of a frame is not known, an empty
   packet still counts as lost data, as in 0.14.0 ([#269]).
+- **A lost leader is asked for only while the camera should still have its
+  frame**: early in the frame, or after it if the camera makes pauses between
+  its frames. A FLIR Blackfly S stops sending when it is asked for the leader of a
+  frame that it no longer has. A new acquisition or stream does not bring it back,
+  only closing the stream channel or the connection does ([#278]).
 - **Packets lost at the end of a frame are asked for again**, the trailer
   included. Nothing after them in the frame showed that they were missing, so
   it ended as `TrailerMissing` without a request ([#272]).
@@ -63,6 +68,7 @@ release opens with what to read before upgrading.
 [#274]: https://github.com/VitalyVorobyev/viva-genicam/pull/274
 [#275]: https://github.com/VitalyVorobyev/viva-genicam/pull/275
 [#276]: https://github.com/VitalyVorobyev/viva-genicam/pull/276
+[#278]: https://github.com/VitalyVorobyev/viva-genicam/issues/278
 
 ## Releases
 

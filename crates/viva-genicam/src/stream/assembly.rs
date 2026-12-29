@@ -2990,7 +2990,7 @@ mod tests {
 
     /// Where no answer comes at all, requests that wait for their turn do not hold a block
     /// up: it closes when the time for all requests is over, as if none had waited. Only the
-    /// last one that went out still gets its time, half of that between two requests.
+    /// last one that went out still gets its time, here half of that between two requests.
     #[test]
     fn a_block_does_not_wait_longer_for_requests_that_had_to_wait() {
         let missing_packets = 100;

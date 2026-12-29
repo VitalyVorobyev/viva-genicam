@@ -536,7 +536,7 @@ for as long as packets are missing. The list keeps the last 96.
 
 Waiting does not hold a silent block open. Once the time for all requests for a packet
 would have been over without the wait, no more are sent for it. The last one sent still
-gets its time to be answered, so a block can close later than before by up to half the time
+gets its time to be answered, so a block can close later than before by up to the time
 between two requests.
 
 Measured on the Basler, with frames of 2048x1536 at 40 MB/s, 40% of all packets dropped,

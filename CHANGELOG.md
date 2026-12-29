@@ -56,7 +56,7 @@ release opens with what to read before upgrading.
   stream.** Opening one now closes the camera's stream channel first, unless it is
   multicast. Its first frame then has the number 1, also on cameras that counted on.
   A camera that is already taking pictures needs another `AcquisitionStart`, which
-  the cameras tried needed before, too ([#PR]).
+  the cameras tried needed before, too ([#283]).
 - **Packets lost at the end of a frame are asked for again**, the trailer
   included. Nothing after them in the frame showed that they were missing, so
   it ended as `TrailerMissing` without a request ([#272]).
@@ -73,6 +73,7 @@ release opens with what to read before upgrading.
 [#275]: https://github.com/VitalyVorobyev/viva-genicam/pull/275
 [#276]: https://github.com/VitalyVorobyev/viva-genicam/pull/276
 [#278]: https://github.com/VitalyVorobyev/viva-genicam/issues/278
+[#283]: https://github.com/VitalyVorobyev/viva-genicam/pull/283
 
 ## Releases
 

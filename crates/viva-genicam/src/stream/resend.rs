@@ -104,6 +104,9 @@ struct Gap {
     requests: u32,
     /// When to ask next; `None` once it has been asked for as often as allowed.
     due: Option<Instant>,
+    /// How long the last request may take to be answered: as long as until another
+    /// one would follow.
+    awaited_until: Option<Instant>,
 }
 
 impl Gap {
@@ -113,6 +116,14 @@ impl Gap {
 
     fn contains(&self, id: u32) -> bool {
         self.first <= id && id <= self.last
+    }
+
+    /// Whether its packets may still come: a request for them has time left to
+    /// be answered, or another is to follow. None follows once the block's
+    /// budget is `spent`.
+    fn may_be_filled(&self, now: Instant, spent: bool) -> bool {
+        let awaited = self.awaited_until.is_some_and(|until| now < until);
+        awaited || (self.due.is_some() && !spent)
     }
 }
 
@@ -167,12 +178,20 @@ impl ResendState {
                     last: id - 1,
                     requests: 0,
                     due: Some(now + delay),
+                    awaited_until: None,
                 });
             }
             self.frontier = id.saturating_add(1);
             return false;
         }
         self.remove_packet(id).is_some_and(|gap| gap.requests > 0)
+    }
+
+    /// Whether any missing packet may still come.
+    pub(super) fn may_bring_more(&self, now: Instant) -> bool {
+        self.gaps
+            .iter()
+            .any(|gap| gap.may_be_filled(now, self.spent))
     }
 
     /// Remove just this missing id, preserving retry history on either side.
@@ -214,6 +233,7 @@ impl ResendState {
             last,
             requests: 0,
             due: Some(due),
+            awaited_until: None,
         };
         // The gaps not asked for yet, and those due again, need their share.
         let waiting = self
@@ -300,6 +320,7 @@ impl ResendState {
                     last: id,
                     requests: 0,
                     due: Some(due),
+                    awaited_until: None,
                 }),
             }
             self.frontier = self.frontier.max(id.saturating_add(1));
@@ -386,6 +407,7 @@ impl ResendState {
             // never follow each other closely.
             let next = (due + config.retry_interval).max(now + config.retry_interval / 2);
             gap.due = (gap.requests < config.max_requests).then_some(next);
+            gap.awaited_until = Some(next);
             out.push(ResendRequest {
                 block_id: block.0,
                 first: gap.first,

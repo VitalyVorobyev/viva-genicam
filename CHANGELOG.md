@@ -10,6 +10,13 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Added
+
+- **Python: the limits on asking for lost packets.** `stream()` takes
+  `resend_budget`, `resend_max_requests` and `resend_retry_ms`, which only Rust
+  could set. With larger ones, frames survive a moment in which several cameras
+  overload one link. The defaults are unchanged ([#275]).
+
 ### Changed
 
 - **`Mono10p` and `Mono12p` images, and their Bayer counterparts, unpack two to
@@ -18,6 +25,11 @@ release opens with what to read before upgrading.
 
 ### Fixed
 
+- **The default block timeout no longer cuts short the requests for lost
+  packets.** A frame closed 100 ms after its last packet, so of ten requests 40 ms
+  apart only three were made. With the default limits only a frame that lost its
+  end can stay open longer, until its third request has had 20 ms. A timeout set
+  with `FrameStream::set_block_timeout` holds as before ([#275]).
 - **A float over an integer with an increment goes to the nearest step.** A
   Basler acA4024-8gm refused an `ExposureTimeAbs` of 1000 us, as the
   `ExposureTimeRaw` it writes through takes 35 us and every 35 us more. It is
@@ -54,6 +66,7 @@ release opens with what to read before upgrading.
 [#272]: https://github.com/VitalyVorobyev/viva-genicam/pull/272
 [#273]: https://github.com/VitalyVorobyev/viva-genicam/pull/273
 [#274]: https://github.com/VitalyVorobyev/viva-genicam/pull/274
+[#275]: https://github.com/VitalyVorobyev/viva-genicam/pull/275
 [#276]: https://github.com/VitalyVorobyev/viva-genicam/pull/276
 [#278]: https://github.com/VitalyVorobyev/viva-genicam/issues/278
 

@@ -367,7 +367,11 @@ so `resend_recovered` is the early warning that the network drops packets.
 A block closes as incomplete when nothing has arrived for it for the **block
 timeout**, 100 ms by default, counted from its *last* packet: a large frame on
 a slow or paced link takes as long as it takes, and only silence ends it.
-`FrameStream::set_block_timeout` changes it.
+If the limits on asking for lost packets ([§4.6](#46-packet-resend)) allow
+requests for longer than the default, the frame waits for the last one. A timeout
+set with `FrameStream::set_block_timeout` holds in any case. Three frames can be
+open at once: whatever it still waits for, a frame closes when the third one
+after it starts.
 
 Incomplete frames are counted and, by default, not delivered.
 `set_deliver_incomplete(true)` hands them over too, with a `status` that says
@@ -410,9 +414,29 @@ the stream needs nothing more.
 | | CLI | Rust | Python |
 |---|---|---|---|
 | Turn it off | `--no-resend` | `StreamOptions::resend(ResendPolicy::Off)` | `resend=False` |
+| Share of a frame that may be asked for, from 0 to 1 | | `FrameStream::set_resend_budget(1.0)` | `resend_budget=1.0` |
+| Requests for one packet | | `FrameStream::set_resend_max_requests(10)` | `resend_max_requests=10` |
+| Time between them | | `FrameStream::set_resend_retry_interval(Duration::from_millis(40))` | `resend_retry_ms=40` |
 
-`FrameStream::set_resend_delay`, `set_resend_retry_interval`,
-`set_resend_max_requests` and `set_resend_budget` change the numbers above.
+`FrameStream::set_resend_delay` changes how old a gap must be before the first
+request, in Rust only.
+
+**Several cameras on one link.** If they all send at the same moment and faster
+than the link carries, a switch drops packets of every frame. With the defaults,
+a large frame is then often given up: the library asks for at most a quarter of
+its packets, and three times for each. `resend_budget_spent` counts the frames
+that reached the first limit. The camera still has their packets, so the three
+limits above can be raised. We tried it with four cameras that sent a frame at
+once, at 128% of a 1 Gb/s link. Of 160 frames of 2048x1536, 1 came complete with
+the defaults and 160 with the values in the table. Of 640 frames of 640x480 it
+was 615 and 640. A frame then arrives later, by up to the time of all its
+requests.
+
+But a camera can also get too many requests. With the same values, 40% of all
+packets lost and large frames, a Basler acA4024-8gm stopped answering them until
+it was reset. So raise the limits no further than you need, and try them with
+your camera.
+
 A multicast stream never asks, nor does one built with
 `FrameStream::from_socket` on a camera another application controls; only
 the controlling application should.

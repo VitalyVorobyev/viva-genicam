@@ -177,6 +177,9 @@ class Camera:
         deliver_incomplete: bool = False,
         monitor: bool = False,
         probe: bool = True,
+        resend_budget: Optional[float] = None,
+        resend_max_requests: Optional[int] = None,
+        resend_retry_ms: Optional[float] = None,
     ) -> FrameStream: ...
 
 class ControlState(str, Enum):

@@ -33,7 +33,10 @@
 //!   way behind, or back to 1, is a restart.
 //! - **Resend.** With resend on, each block tracks its gaps
 //!   ([`ResendState`]); [`Assembler::resend_due`] says which ranges to ask
-//!   for, and a camera's "no longer available" answer closes a range.
+//!   for, and a camera's "no longer available" answer closes a range. Where it
+//!   may ask for longer than the default block timeout, the block waits for the
+//!   last request. A timeout that the application set holds, and so does the
+//!   limit on blocks in flight.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -172,6 +175,9 @@ pub(crate) struct AssemblyConfig {
     pub payload_size: Option<usize>,
     /// Inactivity after which an unfinished block closes.
     pub block_timeout: Duration,
+    /// Whether the application set that. If not, a block waits longer where
+    /// [`Self::resend`] allows requests for longer.
+    pub block_timeout_set: bool,
     /// Whether and how to ask for lost packets.
     pub resend: ResendConfig,
 }
@@ -183,6 +189,7 @@ impl AssemblyConfig {
             packet_size,
             payload_size: None,
             block_timeout: DEFAULT_BLOCK_TIMEOUT,
+            block_timeout_set: false,
             resend: ResendConfig::default(),
         }
     }
@@ -867,6 +874,14 @@ impl Assembler {
                 && block.leader.is_some()
                 && !block.any_payload
                 && block.trailer.is_none()
+            {
+                continue;
+            }
+            // The resend limits may allow requests for longer than the default.
+            let asking = |state: &ResendState| state.may_bring_more(now);
+            if !self.config.block_timeout_set
+                && self.config.resend.enabled
+                && block.resend.as_ref().is_some_and(asking)
             {
                 continue;
             }
@@ -2066,6 +2081,21 @@ mod tests {
         out
     }
 
+    /// What the receive thread does while nothing arrives, every millisecond
+    /// after `t0` until a block leaves: poll, then ask.
+    fn idle(
+        asm: &mut Assembler,
+        t0: Instant,
+        mut ms: std::ops::RangeInclusive<u32>,
+    ) -> Vec<AssembledBlock> {
+        ms.find_map(|ms| {
+            let out = poll(asm, t0 + ms * MS);
+            due(asm, t0 + ms * MS);
+            (!out.is_empty()).then_some(out)
+        })
+        .unwrap_or_default()
+    }
+
     /// `datagrams` in every order.
     fn every_order(datagrams: &[Datagram]) -> Vec<Vec<Datagram>> {
         if datagrams.len() <= 1 {
@@ -2706,7 +2736,7 @@ mod tests {
                         assert_eq!(stats.snapshot().resend_recovered, 1, "{case}");
                     } else {
                         assert!(out.is_empty(), "{case}");
-                        out = poll(&mut asm, t0 + 103 * MS);
+                        out = idle(&mut asm, t0, 4..=103);
                         let missing = FrameStatus::Incomplete { missing_packets: 1 };
                         assert_eq!(out[0].status, missing, "{case}");
                         assert_eq!(stats.snapshot().resend_recovered, 0, "{case}");
@@ -2820,7 +2850,7 @@ mod tests {
                             (feed(&mut asm, sent, t0 + 5 * MS), FrameStatus::Complete)
                         } else {
                             (
-                                poll(&mut asm, t0 + 102 * MS),
+                                idle(&mut asm, t0, 5..=102),
                                 FrameStatus::Incomplete { missing_packets: 1 },
                             )
                         };
@@ -2831,6 +2861,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Asks for a lost packet up to ten times, 40 ms apart: longer than the block
+    /// timeout.
+    fn patient_assembler(budget: f64) -> Assembler {
+        let (mut asm, _) = resend_assembler();
+        let mut config = asm.config();
+        config.resend.max_requests = 10;
+        config.resend.retry_interval = 40 * MS;
+        config.resend.budget = budget;
+        asm.set_config(config);
+        asm
+    }
+
+    /// Lose packet 4 of a block. `answer` says after how many ms something comes
+    /// back, and its status: 0 for the packet itself, else a refusal. Returns
+    /// when the packet was asked for, when the block closed, and how.
+    fn lose_a_packet(
+        mut asm: Assembler,
+        answer: Option<(u32, u16)>,
+    ) -> (Vec<u32>, u32, FrameStatus) {
+        let mut datagrams = block_datagrams(&spec(5, 64, 64), &image(4096, 82));
+        let lost = datagrams.remove(4);
+        let t0 = Instant::now();
+        assert!(feed(&mut asm, &datagrams, t0).is_empty());
+        let mut asked = Vec::new();
+        // As the receive thread does: take what came, poll, then ask.
+        let closed = (0..1000).find_map(|ms| {
+            let at = t0 + ms * MS;
+            let mut out = match answer {
+                Some((when, 0)) if when == ms => feed(&mut asm, std::slice::from_ref(&lost), at),
+                Some((when, status)) if when == ms => feed(&mut asm, &[refusal(status, 5, 4)], at),
+                _ => Vec::new(),
+            };
+            out.append(&mut poll(&mut asm, at));
+            if !due(&mut asm, at).is_empty() {
+                asked.push(ms);
+            }
+            out.pop().map(|block| (ms, block.status))
+        });
+        let (ms, status) = closed.expect("the block never closed");
+        (asked, ms, status)
+    }
+
+    /// A block stays open for as long as a packet of it is asked for, also when
+    /// that takes longer than the block timeout.
+    #[test]
+    fn a_block_waits_for_the_last_request_of_a_packet() {
+        let every: Vec<u32> = (0..10).map(|n| 2 + n * 40).collect();
+        let missing = FrameStatus::Incomplete { missing_packets: 1 };
+        // The answer to the last request completes the block.
+        let came = lose_a_packet(patient_assembler(1.0), Some((370, 0)));
+        assert_eq!(came, (every.clone(), 370, FrameStatus::Complete));
+        // Without one, the block closes once that request has had its time.
+        let lost = lose_a_packet(patient_assembler(1.0), None);
+        assert_eq!(lost, (every, 402, missing));
+        // Nothing is left to wait for after a refusal: the block timeout stands.
+        let (asked, closed, status) = lose_a_packet(patient_assembler(1.0), Some((10, 0x800C)));
+        assert_eq!((asked, status), (vec![2], missing));
+        assert!(closed <= 110, "{closed} ms");
+        // Nor once the budget is spent: a quarter of ten packets is three requests,
+        // and it is seen a tick after the fourth was due.
+        let spent = lose_a_packet(patient_assembler(0.25), None);
+        assert_eq!(spent, (vec![2, 42, 82], 123, missing));
+    }
+
+    /// An application that sets a block timeout wants its blocks by then.
+    #[test]
+    fn a_block_timeout_that_was_set_ends_the_requests() {
+        for (timeout, asked) in [(20, vec![2]), (100, vec![2, 42, 82])] {
+            let mut asm = patient_assembler(1.0);
+            let mut config = asm.config();
+            config.block_timeout = timeout * MS;
+            config.block_timeout_set = true;
+            asm.set_config(config);
+            let missing = FrameStatus::Incomplete { missing_packets: 1 };
+            assert_eq!(lose_a_packet(asm, None), (asked, timeout, missing));
+        }
+    }
+
+    /// The thread may come round late every time. The last request still gets its
+    /// time.
+    #[test]
+    fn a_block_waits_for_a_late_last_request() {
+        let mut asm = patient_assembler(1.0);
+        let mut datagrams = block_datagrams(&spec(5, 64, 64), &image(4096, 84));
+        let lost = datagrams.remove(4);
+        let t0 = Instant::now();
+        assert!(feed(&mut asm, &datagrams, t0).is_empty());
+        for request in 0..10 {
+            let at = t0 + (3 + 45 * request) * MS;
+            assert!(poll(&mut asm, at).is_empty(), "request {request}");
+            assert_eq!(due(&mut asm, at).len(), 1, "request {request}");
+        }
+        // The last one went out at 408 ms.
+        let at = t0 + 427 * MS;
+        assert!(poll(&mut asm, at).is_empty());
+        let out = feed(&mut asm, &[lost], at);
+        assert_eq!(out[0].status, FrameStatus::Complete);
+    }
+
+    /// With resend turned off nothing is asked for any more, so there is nothing
+    /// to wait for either.
+    #[test]
+    fn a_block_does_not_wait_once_resend_is_off() {
+        let (mut asm, _) = resend_assembler();
+        let mut datagrams = block_datagrams(&spec(5, 64, 64), &image(4096, 83));
+        datagrams.remove(4);
+        let t0 = Instant::now();
+        assert!(feed(&mut asm, &datagrams, t0).is_empty());
+        assert_eq!(due(&mut asm, t0 + 2 * MS).len(), 1);
+        let mut config = asm.config();
+        config.resend.enabled = false;
+        asm.set_config(config);
+        assert!(poll(&mut asm, t0 + 99 * MS).is_empty());
+        assert_eq!(poll(&mut asm, t0 + 100 * MS).len(), 1);
     }
 
     /// Where an image has pixels, neither a refusal nor the end of the requests
@@ -3716,6 +3862,32 @@ mod tests {
             }
             let out = feed(&mut asm, &end, silent + 43 * MS);
             assert_eq!(out[0].status, FrameStatus::Complete);
+        }
+    }
+
+    /// Found by silence, a lost end is first asked for at half the block timeout,
+    /// so that also at the default limits the last request has its time only after
+    /// the timeout. The block waits for it, unless the application set the timeout.
+    #[test]
+    fn a_block_waits_for_the_last_request_of_its_end() {
+        for (set, closes) in [(false, 110), (true, 100)] {
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.block_timeout_set = set;
+            asm.set_config(config);
+            let (sent, _) = without_end(5, 2);
+            let t0 = Instant::now();
+            assert!(feed(&mut asm, &sent, t0).is_empty());
+            let mut asked = Vec::new();
+            // As the receive thread does: poll, then ask.
+            let closed = (0..200).find(|&ms| {
+                let out = poll(&mut asm, t0 + ms * MS);
+                if !due(&mut asm, t0 + ms * MS).is_empty() {
+                    asked.push(ms);
+                }
+                !out.is_empty()
+            });
+            assert_eq!((asked, closed), (vec![50, 70, 90], Some(closes)));
         }
     }
 

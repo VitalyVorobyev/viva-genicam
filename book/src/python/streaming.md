@@ -146,6 +146,16 @@ cam.stream(
 )
 ```
 
+With resend on, three more say how far to go for a lost packet:
+
+```python
+cam.stream(
+    resend_budget=1.0,         # ask for up to all of a frame's packets again; default: a quarter
+    resend_max_requests=10,    # how often one packet is asked for; default: 3
+    resend_retry_ms=40,        # and how long after the last time; default: 20
+)
+```
+
 None of these are required. `iface=` is auto-resolved by subnet match if you omit it; the rest fall back to the defaults noted above. What packet delay and resend do is in [Streaming → Packet delay](../tutorials/streaming.md#42-packet-delay) and [Packet resend](../tutorials/streaming.md#46-packet-resend).
 
 Packet size has three settings. Omit both arguments and the camera's current

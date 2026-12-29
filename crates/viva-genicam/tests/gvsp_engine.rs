@@ -894,6 +894,40 @@ async fn a_range_the_camera_no_longer_holds_is_not_asked_for_again() {
     );
 }
 
+/// The default block timeout gives way to the resend limits: four requests for
+/// a lost packet go out, though they take longer than 100 ms. A timeout that the
+/// application sets holds, and the frame closes before the second one.
+#[tokio::test]
+async fn the_resend_limits_stretch_only_the_default_block_timeout() {
+    for (timeout, requests) in [(None, 4), (Some(Duration::from_millis(20)), 1)] {
+        let (mut h, control) = resend_harness(576, 0);
+        h.stream.set_deliver_incomplete(true);
+        h.stream.set_resend_budget(1.0);
+        h.stream.set_resend_max_requests(4);
+        h.stream
+            .set_resend_retry_interval(Duration::from_millis(60));
+        if let Some(timeout) = timeout {
+            h.stream.set_block_timeout(timeout);
+        }
+        let script = PacketScript::new().step(ScriptStep::Drop {
+            block: 9,
+            packet: 2,
+        });
+        h.send(&script.apply(block_datagrams(
+            &BlockSpec::image(9, 64, 32, MONO8, 576),
+            &image(64 * 32, 5),
+        )));
+        let frame = tokio::time::timeout(WAIT, h.stream.next_frame())
+            .await
+            .expect("the frame closes")
+            .expect("stream error")
+            .expect("stream ended");
+        assert_eq!(frame.status, FrameStatus::Incomplete { missing_packets: 1 });
+        let asked = std::iter::from_fn(|| control.next(Duration::from_millis(50))).count();
+        assert_eq!(asked, requests, "block timeout {timeout:?}");
+    }
+}
+
 /// An Allied Vision Manta G-125B answers a request it cannot serve with one
 /// header-only `PACKET_UNAVAILABLE` packet per packet asked for (SR-25):
 /// three answers for a three-packet range count three packets unavailable,

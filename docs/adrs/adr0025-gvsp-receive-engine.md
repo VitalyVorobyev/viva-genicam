@@ -88,7 +88,9 @@ module:
     `packets_size_mismatch`; each kind is logged once with the observed size;
   - the **block timeout counts from the last packet**, default 100 ms
     (`set_block_timeout`, which replaces `set_frame_timeout`). The newest block
-    does not time out while its leader is all it has.
+    does not time out while its leader is all it has. Where resend may ask for a
+    lost packet for longer than the default, the block waits for the last
+    request; a timeout that the application set holds.
 - **Block ids** are compared wrap-aware: 16-bit ids cycle 1..=65535 skipping
   0, 64-bit ids do not wrap. A forward jump counts the skipped ids as missed
   frames; a block up to 100 ids behind the newest is late (its packets are

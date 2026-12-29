@@ -85,6 +85,9 @@ fn configure_receive_wait(socket: &UdpSocket) -> std::io::Result<ReceiveWait> {
 /// the oldest frame, so this bounded default is not a loss-free guarantee.
 pub(crate) const DELIVERY_CAPACITY: usize = 16;
 
+/// In place of a block timeout: the application has not set one.
+const NOT_SET: u64 = u64::MAX;
+
 /// Largest UDP payload, so no datagram is ever truncated by our buffer.
 const DATAGRAM_MAX: usize = 65_536;
 
@@ -278,6 +281,7 @@ fn unpack_target(packed: u64) -> Option<(SocketAddrV4, u16)> {
 pub(crate) struct Shared {
     pub(crate) queue: DeliveryQueue<GenericStreamBlock>,
     pub(crate) stop: AtomicBool,
+    /// [`NOT_SET`] until the application sets one.
     block_timeout_ns: AtomicU64,
     /// `PayloadSize`; 0 when unknown.
     payload_size: AtomicU64,
@@ -299,7 +303,7 @@ impl Shared {
         Self {
             queue: DeliveryQueue::new(DELIVERY_CAPACITY),
             stop: AtomicBool::new(false),
-            block_timeout_ns: AtomicU64::new(DEFAULT_BLOCK_TIMEOUT.as_nanos() as u64),
+            block_timeout_ns: AtomicU64::new(NOT_SET),
             payload_size: AtomicU64::new(0),
             deliver_incomplete: AtomicBool::new(false),
             source_filter: AtomicU32::new(0),
@@ -362,11 +366,15 @@ impl Shared {
 
     pub(crate) fn set_block_timeout(&self, timeout: Duration) {
         self.block_timeout_ns
-            .store(nanos(timeout), Ordering::Relaxed);
+            .store(nanos(timeout).min(NOT_SET - 1), Ordering::Relaxed);
     }
 
-    pub(crate) fn block_timeout(&self) -> Duration {
-        Duration::from_nanos(self.block_timeout_ns.load(Ordering::Relaxed))
+    /// The block timeout, and whether the application set it.
+    fn block_timeout(&self) -> (Duration, bool) {
+        match self.block_timeout_ns.load(Ordering::Relaxed) {
+            NOT_SET => (DEFAULT_BLOCK_TIMEOUT, false),
+            timeout => (Duration::from_nanos(timeout), true),
+        }
     }
 
     pub(crate) fn set_payload_size(&self, size: Option<usize>) {
@@ -496,7 +504,7 @@ fn run(
 ) {
     let _finish = FinishOnExit(shared.clone());
     let mut config = AssemblyConfig::new(packet_size);
-    config.block_timeout = shared.block_timeout();
+    (config.block_timeout, config.block_timeout_set) = shared.block_timeout();
     config.payload_size = shared.payload_size();
     let mut assembler = Assembler::new(config, stats.clone());
     let mut silence = SilenceWatch::new(packet_size);
@@ -513,10 +521,12 @@ fn run(
         let received = receive_wait.recv(&socket, &mut buf);
         // Settings are read after the wait, so one changed while the thread
         // was blocked in the read applies to the datagram that ended it.
+        let (block_timeout, block_timeout_set) = shared.block_timeout();
         let wanted = AssemblyConfig {
             packet_size,
             payload_size: shared.payload_size(),
-            block_timeout: shared.block_timeout(),
+            block_timeout,
+            block_timeout_set,
             resend: shared.resend_config(),
         };
         if wanted != assembler.config() {

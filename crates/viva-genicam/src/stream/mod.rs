@@ -1660,6 +1660,10 @@ impl FrameStream {
     /// Counted from the block's **last** packet, not its first: a large frame
     /// on a slow or paced link takes as long as it takes, and only silence
     /// ends it.
+    ///
+    /// The default gives way where the resend limits allow a lost packet to be
+    /// asked for longer ([`Self::set_resend_max_requests`],
+    /// [`Self::set_resend_retry_interval`]). A timeout set here does not.
     pub fn set_block_timeout(&mut self, timeout: Duration) {
         self.shared.set_block_timeout(timeout);
     }

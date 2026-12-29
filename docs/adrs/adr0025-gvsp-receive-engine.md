@@ -517,8 +517,8 @@ in the next stream too. On two BFS-PGE-31S4M and a BFS-PGE-120S4M we asked for a
 that was gone, 24 times with each version. The next stream brought frames 24 times with
 this rule, and never without it.
 
-It is done when a stream opens, not when one ends: a `FrameStream` does not hold the
-camera, so it cannot write a register then. A camera that refuses the 0 gets the new
+It is done when a stream opens, not when one ends: in Rust, a `FrameStream` does not hold
+the camera, so it cannot write a register then. A camera that refuses the 0 gets the new
 destination all the same.
 
 A multicast group is left alone, as other hosts may be receiving from it. When the channel

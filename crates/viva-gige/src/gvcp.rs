@@ -1976,6 +1976,12 @@ impl GigeDevice {
     }
 
     /// Configure the GVSP host destination for the provided channel.
+    ///
+    /// The channel is closed first (`GevSCPHostPort` 0), as the last stream left it open.
+    /// Without that, a FLIR Blackfly S that has stopped sending
+    /// ([#278](https://github.com/VitalyVorobyev/viva-genicam/issues/278)) stays silent. Not
+    /// for a multicast group, though: other hosts may be receiving from it, and a camera
+    /// that takes pictures would send none until the next `AcquisitionStart`.
     pub async fn set_stream_destination(
         &mut self,
         channel: u32,
@@ -1983,10 +1989,19 @@ impl GigeDevice {
         port: u16,
     ) -> Result<(), GigeError> {
         info!(channel, %ip, port, "configuring stream destination");
+        let host_port = Self::stream_reg(channel, consts::STREAM_DESTINATION_PORT);
+        if !ip.is_multicast() {
+            match self.write_u32(host_port, 0).await {
+                // A camera that refuses this can still stream.
+                Err(GigeError::Status(status)) => {
+                    warn!(channel, %status, "the camera did not close its stream channel");
+                }
+                closed => closed?,
+            }
+        }
         let addr = Self::stream_reg(channel, consts::STREAM_DESTINATION_ADDRESS);
         self.write_u32(addr, u32::from(ip)).await?;
-        let addr = Self::stream_reg(channel, consts::STREAM_DESTINATION_PORT);
-        self.write_u32(addr, u32::from(port)).await?;
+        self.write_u32(host_port, u32::from(port)).await?;
         Ok(())
     }
 
@@ -2789,6 +2804,56 @@ mod tests {
             commands
         });
         (addr, handle)
+    }
+
+    /// A device that takes `count` WRITEREG commands and tells what was written, but answers
+    /// a value of 0 with `status_of_zero`.
+    async fn written_device(
+        count: usize,
+        status_of_zero: u16,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<(u32, u32)>>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let address = socket.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let mut written = Vec::new();
+            let mut buffer = [0u8; 2048];
+            while written.len() < count {
+                let (length, peer) = socket.recv_from(&mut buffer).await.expect("request");
+                assert_eq!((length, &buffer[2..4]), (16, &[0x00, 0x82][..]), "WRITEREG");
+                let word = |at: usize| u32::from_be_bytes(buffer[at..at + 4].try_into().unwrap());
+                let (register, value) = (word(8), word(12));
+                written.push((register, value));
+                let status = if value == 0 { status_of_zero } else { 0 };
+                let mut ack = status.to_be_bytes().to_vec();
+                ack.extend_from_slice(&[0x00, 0x83, 0x00, 0x04]);
+                ack.extend_from_slice(&buffer[6..8]);
+                ack.extend_from_slice(&1u32.to_be_bytes());
+                socket.send_to(&ack, peer).await.expect("ack");
+            }
+            written
+        });
+        (address, task)
+    }
+
+    /// A stream channel is closed before it gets a new destination. A camera that refuses
+    /// that gets one all the same. A multicast group is left alone.
+    #[tokio::test]
+    async fn a_stream_channel_is_closed_before_it_gets_a_destination() {
+        let host = Ipv4Addr::new(192, 168, 1, 2);
+        let group = Ipv4Addr::new(239, 0, 0, 1);
+        for (ip, status_of_zero) in [(host, 0), (host, 0x8002), (group, 0)] {
+            let mut expected = vec![(0x0D40, 0), (0x0D58, u32::from(ip)), (0x0D40, 4321)];
+            if ip == group {
+                expected.remove(0);
+            }
+            let (addr, server) = written_device(expected.len(), status_of_zero).await;
+            let mut device = GigeDevice::open(addr).await.expect("open");
+            device
+                .set_stream_destination(1, ip, 4321)
+                .await
+                .expect("set the destination");
+            assert_eq!(server.await.expect("join"), expected, "{ip}");
+        }
     }
 
     #[tokio::test]

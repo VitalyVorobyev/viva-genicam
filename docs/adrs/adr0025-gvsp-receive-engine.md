@@ -509,3 +509,25 @@ The price, for every camera: with less than 5 ms between the blocks, a lost lead
 asked for at most once if a block takes 12 to 44 ms, and not at all if it takes less. With
 pauses between them, a block of less than 12 ms stays incomplete if its first data packet
 is lost with the leader, because then it is not clear that there was a pause.
+
+**2026-12-29 amendment (SR-40, #278):** opening a stream closes the camera's stream channel
+first: `GevSCPHostPort` gets 0, then `GevSCDA` and the new port. Until now nothing ever
+wrote that 0. So a Blackfly S that had stopped sending, as described above, stayed silent
+in the next stream too. On two BFS-PGE-31S4M and a BFS-PGE-120S4M we asked for a leader
+that was gone, 24 times with each version. The next stream brought frames 24 times with
+this rule, and never without it.
+
+It is done when a stream opens, not when one ends: a `FrameStream` does not hold the
+camera, so it cannot write a register then. A camera that refuses the 0 gets the new
+destination all the same.
+
+A multicast group is left alone, as other hosts may be receiving from it. When the channel
+is closed while they take pictures, these cameras and a Basler acA4024-8gm send nothing
+until the next `AcquisitionStart`. Without the 0, a new stream to the same group goes on at
+once, and a second receiver misses nothing. To a single host the 0 makes no difference
+there: without it, too, a new stream got at most one frame until the next
+`AcquisitionStart`.
+
+Opening a stream takes one register write longer: about 1.5 ms on the Blackfly S, 3.6 ms on
+the Basler. All four cameras now start each unicast stream with block 1. Before, they went
+on counting from the last one.

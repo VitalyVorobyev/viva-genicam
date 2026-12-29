@@ -185,10 +185,11 @@ pub(crate) async fn run(
                     event_dest,
                     exposure_end_dest,
                     max_on_wire: store.max_on_wire(),
+                    stopped: store.stream_stopped(),
                 }
             };
 
-            if config.dest_port == 0 || config.dest_ip == Ipv4Addr::UNSPECIFIED {
+            if config.stopped || config.dest_port == 0 || config.dest_ip == Ipv4Addr::UNSPECIFIED {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -337,6 +338,8 @@ struct FrameConfig {
     event_dest: Option<SocketAddr>,
     exposure_end_dest: Option<SocketAddr>,
     max_on_wire: Option<u32>,
+    /// The stream channel has stopped, and was not closed since.
+    stopped: bool,
 }
 
 /// `GevSCPD` counts timestamp ticks, not nanoseconds: convert with the tick

@@ -3240,6 +3240,29 @@ async fn stream_destination(fake: &viva_fake_gige::FakeCamera) -> (u32, u32) {
     )
 }
 
+/// A camera that stopped sending during the last stream sends in the next one: opening it
+/// closes the stream channel first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_stream_channel_sends_again_in_a_new_stream() {
+    let cam = common::TestCamera::start_with(|b| b.stream_stopped(true)).await;
+    let device = discover_fake().await;
+    let mut camera = connect_gige(&device).await.expect("connect");
+    let mut frames = camera
+        .open_stream(viva_genicam::StreamOptions::new())
+        .expect("open the stream");
+    camera.acquisition_start().expect("start");
+    let frame = tokio::time::timeout(Duration::from_secs(5), frames.next_frame())
+        .await
+        .expect("the camera sends nothing")
+        .expect("frame error")
+        .expect("stream ended without a frame");
+    assert!(frame.is_complete());
+    camera.acquisition_stop().expect("stop");
+    drop(frames);
+    drop(camera);
+    cam.stop().await;
+}
+
 /// A camera that declares a `PayloadSize` above the bound is refused before
 /// the stream is built: the error names the value and the limit, and the
 /// camera's stream channel is never pointed at the host, so nothing is sent

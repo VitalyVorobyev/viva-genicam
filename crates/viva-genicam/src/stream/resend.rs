@@ -726,6 +726,26 @@ mod tests {
         assert_eq!(due(&mut state, t0 + 2 * MS, 100), vec![(3, 4)]);
     }
 
+    /// Eight of ten packets are lost, and what is sent again as well: a budget of
+    /// one is spent after the first request, one of two after the second.
+    #[test]
+    fn a_budget_above_one_asks_for_packets_more_than_once() {
+        for (budget, requests) in [(1.0, 1), (2.0, 2), (f64::INFINITY, 3)] {
+            let config = ResendConfig { budget, ..config() };
+            let mut state = ResendState::default();
+            let t0 = Instant::now();
+            for id in [0, 9] {
+                state.arrived(id, t0, config.delay);
+            }
+            let mut out = Vec::new();
+            for ms in 0..200 {
+                let none = &mut Unanswered::default();
+                state.due(t0 + ms * MS, &config, 10, (7, false), none, &mut out);
+            }
+            assert_eq!(out.len(), requests, "budget {budget}");
+        }
+    }
+
     /// A packet that was only overtaken fills its gap before it is due.
     #[test]
     fn a_reordered_packet_is_not_asked_for() {

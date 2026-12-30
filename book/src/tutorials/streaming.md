@@ -423,7 +423,7 @@ the stream needs nothing more.
 | | CLI | Rust | Python |
 |---|---|---|---|
 | Turn it off | `--no-resend` | `StreamOptions::resend(ResendPolicy::Off)` | `resend=False` |
-| Share of a frame that may be asked for, from 0 to 1 | | `FrameStream::set_resend_budget(1.0)` | `resend_budget=1.0` |
+| Share of a frame that may be asked for, retries included | | `FrameStream::set_resend_budget(1.0)` | `resend_budget=1.0` |
 | Requests for one packet | | `FrameStream::set_resend_max_requests(10)` | `resend_max_requests=10` |
 | Time between them | | `FrameStream::set_resend_retry_interval(Duration::from_millis(40))` | `resend_retry_ms=40` |
 
@@ -440,6 +440,11 @@ once, at 128% of a 1 Gb/s link. Of 160 frames of 2048x1536, 1 came complete with
 the defaults and 160 with the values in the table. Of 640 frames of 640x480 it
 was 615 and 640. A frame then arrives later, by up to the time of all its
 requests.
+
+The first limit can be larger than 1. The heavier the overload, the more of the
+packets that are sent again get lost too, and then a large frame needs more
+requests than it has packets. At 160% of the link, 87 of 120 frames of 2048x1536
+came complete with the values in the table, and all 120 with a budget of 10.
 
 Whatever the limits, a stream sends the camera at most 24 requests at a time, and
 the next one when an answer has come, or after 50 ms without any. Not every camera

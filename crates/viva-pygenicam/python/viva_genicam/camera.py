@@ -573,7 +573,8 @@ class Camera:
         lost packets again; by default it is asked when it supports resend.
         Three limits decide when a frame with missing packets is given up:
         ``resend_budget`` is the largest share of its packets that may be asked
-        for again, retries included, from 0 to 1 (default 0.25);
+        for again, retries included (default 0.25). It can be larger than 1, as
+        a packet that is sent again can get lost again;
         ``resend_max_requests`` is how often one packet is asked for (default
         3), and ``resend_retry_ms`` the time between two requests for it
         (default 20). Raise them where several cameras share a link that they

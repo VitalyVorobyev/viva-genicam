@@ -266,9 +266,9 @@ pub(crate) fn build_gige_stream(
              pass no packet size, multicast group, port or packet delay with monitor=True",
         ));
     }
-    if resend_budget.is_some_and(|share| !(0.0..=1.0).contains(&share)) {
+    if resend_budget.is_some_and(|share| share.is_nan() || share < 0.0) {
         return Err(parse_error(
-            "resend_budget is a share of a frame's packets: pass a number from 0 to 1",
+            "resend_budget is a share of a frame's packets: pass 0 or more",
         ));
     }
     if resend_max_requests == Some(0) {

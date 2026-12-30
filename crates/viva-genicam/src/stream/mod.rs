@@ -1744,11 +1744,15 @@ impl FrameStream {
     }
 
     /// The share of a block's packets its requests may ask for, retries
-    /// included (default 0.25, rounded up). A block that lost more is not
-    /// worth flooding the camera for; it closes incomplete.
+    /// included (default 0.25, rounded up). A block that lost more closes
+    /// incomplete.
+    ///
+    /// It can be larger than 1, for packets that are lost again after they were
+    /// sent again. With `f64::INFINITY` only the number of requests for each
+    /// packet is limited ([`set_resend_max_requests`](Self::set_resend_max_requests)).
     pub fn set_resend_budget(&mut self, share: f64) {
-        let share = if share.is_nan() { 0.0 } else { share };
-        self.shared.set_resend_budget(share.clamp(0.0, 1.0));
+        // NaN is taken as 0.
+        self.shared.set_resend_budget(share.max(0.0));
     }
 
     /// Update or set the time synchronization model for timestamp mapping.

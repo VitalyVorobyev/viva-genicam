@@ -72,9 +72,8 @@ def test_a_frame_that_lost_more_than_a_quarter_needs_a_larger_budget(budget, who
 @pytest.mark.parametrize(
     ("option", "value", "says"),
     [
-        ("resend_budget", -0.1, "from 0 to 1"),
-        ("resend_budget", 1.1, "from 0 to 1"),
-        ("resend_budget", float("nan"), "from 0 to 1"),
+        ("resend_budget", -0.1, "0 or more"),
+        ("resend_budget", float("nan"), "0 or more"),
         ("resend_max_requests", 0, "at least 1"),
         ("resend_retry_ms", -1.0, "resend_retry_ms"),
         ("resend_retry_ms", float("inf"), "resend_retry_ms"),

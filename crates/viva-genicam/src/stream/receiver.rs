@@ -548,11 +548,11 @@ fn run(
                     assembler.ingest(&buf[..len], Instant::now(), &mut done);
                 }
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
+            // Nothing waits in the socket.
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                assembler.settle(Instant::now());
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
             // An ICMP port-unreachable for something this socket sent comes
             // back as WSAECONNRESET on Windows (ECONNREFUSED elsewhere). It
             // says nothing about the stream, so it must not end it (SR-22).

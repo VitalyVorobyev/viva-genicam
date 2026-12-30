@@ -810,7 +810,7 @@ impl AcquisitionStatus {
 }
 
 /// One stream's counters on the wire: `viva_genicam::StreamStats`, with the
-/// six reasons a packet was ignored summed into one.
+/// seven reasons a packet was ignored summed into one.
 ///
 /// **USB3 Vision** streams fill the frame counters the same way. Of the packet
 /// counters, `packets_received` counts bulk transfers and `packets_ignored`
@@ -1484,7 +1484,7 @@ mod tests {
         );
     }
 
-    /// The six reasons a packet goes unused are one count on the wire, and
+    /// The seven reasons a packet goes unused are one count on the wire, and
     /// the elapsed time is whole milliseconds.
     #[cfg(feature = "genicam")]
     #[test]
@@ -1504,6 +1504,7 @@ mod tests {
         stats.packets_ignored_late = 4;
         stats.packets_ignored_error_status = 5;
         stats.packets_ignored_foreign = 6;
+        stats.packets_ignored_untrusted = 7;
         stats.resend_requested = 7;
         stats.resend_recovered = 8;
         stats.resend_unavailable = 9;
@@ -1515,7 +1516,7 @@ mod tests {
         stats.elapsed = std::time::Duration::from_micros(2_500_900);
 
         let wire = StreamCounters::from(&stats);
-        assert_eq!(wire.packets_ignored, 21);
+        assert_eq!(wire.packets_ignored, 28);
         assert_eq!(wire.packets_ignored, stats.packets_ignored());
         assert_eq!(wire.elapsed_ms, 2_500);
         assert_eq!(wire.frames_lost(), stats.frames_lost());

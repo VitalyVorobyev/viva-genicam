@@ -76,6 +76,10 @@ pub struct StreamStats {
     pub packets_ignored_error_status: u64,
     /// Datagrams from an address other than the camera's.
     pub packets_ignored_foreign: u64,
+    /// Data packets that the camera sent again right before the end of a
+    /// frame. A FLIR Blackfly S sends many of these with wrong bytes, so they
+    /// are not used, and are asked for once more if the limits allow.
+    pub packets_ignored_untrusted: u64,
     /// Data packets, other than a block's last, whose length is not the
     /// stride the packet size implies. They are not used: a frame that had
     /// one closes incomplete.
@@ -126,6 +130,7 @@ impl StreamStats {
             + self.packets_ignored_late
             + self.packets_ignored_error_status
             + self.packets_ignored_foreign
+            + self.packets_ignored_untrusted
     }
 }
 
@@ -147,6 +152,8 @@ pub(crate) enum IgnoredPacket {
     ErrorStatus,
     /// From an address other than the camera's.
     Foreign,
+    /// Sent again right before the end of a block, so its bytes may be wrong.
+    Untrusted,
 }
 
 #[derive(Debug)]
@@ -175,6 +182,7 @@ struct StatsInner {
     ignored_late: AtomicU64,
     ignored_error_status: AtomicU64,
     ignored_foreign: AtomicU64,
+    ignored_untrusted: AtomicU64,
     packets_size_mismatch: AtomicU64,
     resend_requested: AtomicU64,
     resend_recovered: AtomicU64,
@@ -219,6 +227,7 @@ impl StreamStatsAccumulator {
                 ignored_late: zero(),
                 ignored_error_status: zero(),
                 ignored_foreign: zero(),
+                ignored_untrusted: zero(),
                 packets_size_mismatch: zero(),
                 resend_requested: zero(),
                 resend_recovered: zero(),
@@ -274,6 +283,7 @@ impl StreamStatsAccumulator {
             IgnoredPacket::Late => &self.inner.ignored_late,
             IgnoredPacket::ErrorStatus => &self.inner.ignored_error_status,
             IgnoredPacket::Foreign => &self.inner.ignored_foreign,
+            IgnoredPacket::Untrusted => &self.inner.ignored_untrusted,
         };
         add(counter, 1);
     }
@@ -393,6 +403,7 @@ impl StreamStatsAccumulator {
             packets_ignored_late: get(&inner.ignored_late),
             packets_ignored_error_status: get(&inner.ignored_error_status),
             packets_ignored_foreign: get(&inner.ignored_foreign),
+            packets_ignored_untrusted: get(&inner.ignored_untrusted),
             packets_size_mismatch: get(&inner.packets_size_mismatch),
             resend_requested: get(&inner.resend_requested),
             resend_recovered: get(&inner.resend_recovered),

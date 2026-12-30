@@ -66,3 +66,29 @@ skips the active transaction's ID if the 16-bit counter wraps.
 - The regression fixture for the facade moved into `viva-fake-gige`
   (`delay_ack`, `pending_ack`, `enforce_heartbeat`), so the test ships with
   the package that runs it.
+
+## Amendment — 2026-12-30: a silent device is asked again sooner
+
+GVCP runs over UDP, so a command or its answer can get lost, for example while
+several cameras fill the link. Only the next attempt, after 500 ms, sent the
+command again. If the command was lost, a software trigger was late by that much.
+If only its answer was lost, whatever came next was late, and the lost answer can
+also be that of a heartbeat.
+
+- Within an attempt, a command without an answer goes out again after
+  `repeat_after`, then after twice as long, and so on: after 60, 180 and 420 ms
+  for the FLIR cameras we tried. The attempt still ends after the control timeout,
+  and there are as many attempts as before.
+- `enable_pending_ack` sets `repeat_after`. With `PENDING_ACK` on, a device
+  answers or asks for more time within `GevGVCPPendingTimeout`; 40 ms are added
+  for the way there and back. A device without such a promise gets 200 ms.
+  `GigeDevice::set_repeat_after` changes the time or turns repeats off. A raw
+  `GigeDevice` and a monitor send a command once per attempt, as before.
+- A repeat has the same request ID, as a retry always had. The attempt goes on
+  without repeats after a `PENDING_ACK`, as the device has the command, and after
+  a heartbeat, which has an ID of its own. A Basler acA4024-8gm knows only the
+  last ID: with a register read between two copies of a software trigger it took
+  two images each time (12 of 12). A resend request between them changed nothing.
+  Two BFS-PGE-31S4M and a BFS-PGE-120S4M took one image in every case.
+- An ICMP error after a repeat does not end the wait, as after a heartbeat. The
+  copy before drew none, so the device may have it and be at work.

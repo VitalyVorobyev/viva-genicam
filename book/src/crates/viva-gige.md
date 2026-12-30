@@ -126,6 +126,13 @@ with separate request IDs, and drains their replies
 `GigeDevice` opts in with `set_inflight_keepalive_period`. Each wait lasts
 `set_control_timeout` (500 ms by default) unless the device asks for more.
 
+Within that wait, `GigeDevice` can send a command whose answer is missing again,
+with the same request ID, so that a lost datagram doesn't cost the whole 500 ms.
+`enable_pending_ack` turns this on, and `viva-genicam` calls it for every camera
+that it controls. The first repeat goes out 40 ms after the time in which the
+device promises to answer or to ask for more, or after 200 ms if it promises
+none. `set_repeat_after` changes that time or turns repeats off.
+
 ### IP configuration
 
 `force_ip` assigns a temporary address to a camera identified by MAC — useful

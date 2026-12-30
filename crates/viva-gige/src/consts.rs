@@ -173,6 +173,13 @@ pub const GENCP_WRITE_OVERHEAD: usize = 8;
 
 /// Default timeout for control transactions.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
+/// `GevGVCPPendingTimeout`: with `PENDING_ACK` on, the longest a device takes
+/// to answer a command or to ask for more time, in milliseconds.
+pub const PENDING_TIMEOUT: u64 = 0x0000_0958;
+/// Allowed on top of that for the way there and back.
+pub const ANSWER_MARGIN: Duration = Duration::from_millis(40);
+/// When to send a command again to a device that promises no such time.
+pub const REPEAT_AFTER: Duration = Duration::from_millis(200);
 /// Maximum number of automatic retries for a control transaction.
 pub const MAX_RETRIES: usize = 4;
 /// Maximum number of consecutive PENDING_ACKs honoured for one command.

@@ -41,7 +41,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::resend::{Answer, ResendConfig, ResendRequest, ResendState};
+use super::resend::{Answer, ResendConfig, ResendRequest, ResendState, Unanswered};
 use super::stats::{IgnoredPacket, StreamStatsAccumulator};
 use bytes::Bytes;
 use tracing::{debug, warn};
@@ -550,6 +550,7 @@ pub(crate) struct Assembler {
     ended: bool,
     /// When the last packet of any kind came.
     last_packet: Option<Instant>,
+    unanswered: Unanswered,
     spare_bitmaps: Vec<PacketBitmap>,
     largest_estimate: usize,
     warned: Warned,
@@ -573,6 +574,7 @@ impl Assembler {
             last_block_id: None,
             ended: false,
             last_packet: None,
+            unanswered: Unanswered::default(),
             spare_bitmaps: Vec::new(),
             largest_estimate: 0,
             warned: Warned::default(),
@@ -608,9 +610,14 @@ impl Assembler {
     /// appended to `out` in the order they started.
     pub(crate) fn ingest(&mut self, datagram: &[u8], now: Instant, out: &mut Vec<AssembledBlock>) {
         let last_packet = self.last_packet.replace(now);
+        let header = parse_header(datagram).ok();
+        if let Some(header) = &header {
+            let (block_id, id) = (header.block_id, header.packet_id);
+            self.unanswered.came(block_id, id, header.status, now);
+        }
         // A camera that cannot resend a packet answers with a bare header, so
         // the status is read before anything else is parsed.
-        if let Ok(header) = parse_header(datagram)
+        if let Some(header) = header
             && let Some(answer) = resend_answer(header.status)
         {
             // A final refusal brings nothing, so it does not keep the block open:
@@ -837,6 +844,7 @@ impl Assembler {
                 &config,
                 packets,
                 (block.block_id, block.extended_ids),
+                &mut self.unanswered,
                 out,
             );
             waiting += done.newly_requested;
@@ -1481,7 +1489,7 @@ mod tests {
     //! invented, so nothing here sleeps.
 
     use super::*;
-    use crate::stream::resend::ResendRequest;
+    use crate::stream::resend::{MAX_UNANSWERED, ResendRequest};
     use viva_fake_gige::{BlockSpec, Datagram, PacketKind, block_datagrams, image_size};
     use viva_fake_gige::{MONO8, MONO12_PACKED, PacketScript, ScriptStep};
 
@@ -2927,6 +2935,93 @@ mod tests {
         assert_eq!(spent, (vec![2, 42, 82], 123, missing));
     }
 
+    /// A block without every second of its 200 data packets, and a camera that answers two
+    /// requests every millisecond, in the order they come, as an acA4024-8gm does. Its
+    /// answer number `n` brings the packet if `answer(n)` is 0, else refuses it with that
+    /// status, and `None` is lost. Returns how the block ends and when (ms), and the most
+    /// requests that waited in the camera.
+    fn answered_one_by_one(
+        mut asm: Assembler,
+        answer: impl Fn(u32) -> Option<u16>,
+    ) -> (FrameStatus, u32, usize) {
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+        let datagrams = block_datagrams(&spec(5, stride as u32, 200), &image(200 * stride, 85));
+        let t0 = Instant::now();
+        for datagram in datagrams.iter().filter(|d| d.packet_id % 2 == 0) {
+            feed(&mut asm, std::slice::from_ref(datagram), t0);
+        }
+        feed(&mut asm, &datagrams[201..], t0);
+        let (mut waiting, mut most) = (VecDeque::new(), 0);
+        for n in 0..20_000 {
+            let at = t0 + n * MS / 2;
+            waiting.extend(due(&mut asm, at));
+            most = most.max(waiting.len());
+            let answered = waiting.pop_front().map(|request| request.first as usize);
+            let mut out = match answered.zip(answer(n)) {
+                Some((id, 0)) => feed(&mut asm, &datagrams[id..=id], at),
+                Some((id, status)) => feed(&mut asm, &[refusal(status, 5, id as u8)], at),
+                None => Vec::new(),
+            };
+            out.extend(poll(&mut asm, at));
+            if let Some(block) = out.pop() {
+                return (block.status, n / 2, most);
+            }
+        }
+        panic!("the block never closes");
+    }
+
+    /// The camera never has more requests to answer than it takes, but always one as long
+    /// as something is missing: it is done with all 100 after 50 ms. Whether it sends the
+    /// packets, refuses them, or some answers are lost.
+    #[test]
+    fn a_camera_gets_no_more_requests_than_it_takes() {
+        let (status, ms, most) = answered_one_by_one(patient_assembler(10.0), |_| Some(0));
+        assert_eq!((status, most), (FrameStatus::Complete, MAX_UNANSWERED));
+        assert!(ms <= 52, "{ms} ms");
+        let (status, _, most) =
+            answered_one_by_one(patient_assembler(10.0), |n| (n % 3 > 0).then_some(0));
+        assert_eq!((status, most), (FrameStatus::Complete, MAX_UNANSWERED));
+        // Refused, the block closes after the block timeout.
+        let missing_packets = 100;
+        let refused = FrameStatus::Incomplete { missing_packets };
+        let (status, ms, most) = answered_one_by_one(patient_assembler(10.0), |_| Some(0x800C));
+        assert_eq!((status, ms, most), (refused, 100, MAX_UNANSWERED));
+    }
+
+    /// Where no answer comes at all, requests that wait for their turn do not hold a block
+    /// up: it closes when the time for all requests is over, as if none had waited. Only the
+    /// last one that went out still gets its time, here half of that between two requests.
+    #[test]
+    fn a_block_does_not_wait_longer_for_requests_that_had_to_wait() {
+        let missing_packets = 100;
+        for (requests, every) in [(10, 40), (3, 100)] {
+            let mut asm = patient_assembler(10.0);
+            let mut config = asm.config();
+            config.resend.max_requests = requests;
+            config.resend.retry_interval = every * MS;
+            asm.set_config(config);
+            let (status, ms, most) = answered_one_by_one(asm, |_| None);
+            assert_eq!(status, FrameStatus::Incomplete { missing_packets });
+            let over = 2 + requests * every;
+            assert!((over..=over + every / 2).contains(&ms), "{ms} ms");
+            assert!(most <= MAX_UNANSWERED, "{most}");
+        }
+    }
+
+    /// Nor does it close before its first request, however long that is put off.
+    #[test]
+    fn a_block_waits_for_a_first_request_later_than_the_block_timeout() {
+        let mut asm = patient_assembler(1.0);
+        let mut config = asm.config();
+        (config.resend.delay, config.resend.max_requests) = (300 * MS, 1);
+        asm.set_config(config);
+        let (asked, closed, status) = lose_a_packet(asm, Some((303, 0)));
+        assert_eq!(
+            (asked, closed, status),
+            (vec![300], 303, FrameStatus::Complete)
+        );
+    }
+
     /// An application that sets a block timeout wants its blocks by then.
     #[test]
     fn a_block_timeout_that_was_set_ends_the_requests() {
@@ -2945,21 +3040,23 @@ mod tests {
     /// time.
     #[test]
     fn a_block_waits_for_a_late_last_request() {
-        let mut asm = patient_assembler(1.0);
-        let mut datagrams = block_datagrams(&spec(5, 64, 64), &image(4096, 84));
-        let lost = datagrams.remove(4);
-        let t0 = Instant::now();
-        assert!(feed(&mut asm, &datagrams, t0).is_empty());
-        for request in 0..10 {
-            let at = t0 + (3 + 45 * request) * MS;
-            assert!(poll(&mut asm, at).is_empty(), "request {request}");
-            assert_eq!(due(&mut asm, at).len(), 1, "request {request}");
+        // The last one goes out at 408 or 498 ms, and has 20 ms.
+        for every in [45, 55] {
+            let mut asm = patient_assembler(1.0);
+            let mut datagrams = block_datagrams(&spec(5, 64, 64), &image(4096, 84));
+            let lost = datagrams.remove(4);
+            let t0 = Instant::now();
+            assert!(feed(&mut asm, &datagrams, t0).is_empty());
+            for request in 0..10 {
+                let at = t0 + (3 + every * request) * MS;
+                assert!(poll(&mut asm, at).is_empty(), "request {request}");
+                assert_eq!(due(&mut asm, at).len(), 1, "request {request}");
+            }
+            let at = t0 + (3 + every * 9 + 19) * MS;
+            assert!(poll(&mut asm, at).is_empty());
+            let out = feed(&mut asm, &[lost], at);
+            assert_eq!(out[0].status, FrameStatus::Complete);
         }
-        // The last one went out at 408 ms.
-        let at = t0 + 427 * MS;
-        assert!(poll(&mut asm, at).is_empty());
-        let out = feed(&mut asm, &[lost], at);
-        assert_eq!(out[0].status, FrameStatus::Complete);
     }
 
     /// With resend turned off nothing is asked for any more, so there is nothing

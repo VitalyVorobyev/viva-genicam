@@ -33,11 +33,15 @@
 //!   times in all. A request that had to wait does not put off the next ones.
 //! - **Budget.** A block's requests — retries included — stop once they would
 //!   ask for more than [`ResendConfig::budget`] of its packets.
+//! - **Waiting requests.** The camera gets [`MAX_UNANSWERED`] requests to answer at a
+//!   time, for all blocks together, and one more for every [`NO_ANSWER`] without an
+//!   answer. The next ones wait for their turn ([`Unanswered`]).
 //! - **Answers.** A camera that cannot resend says so with a bare GVSP header
 //!   whose status names why; the final ones stop retries for the named packet
 //!   (or that packet and its predecessors), preserving recoverable neighbours
 //!   ([`ResendState::unavailable`]).
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Wait this long after a gap opens before asking for it.
@@ -92,6 +96,77 @@ pub(crate) struct ResendRequest {
     pub extended_ids: bool,
 }
 
+/// Requests that a camera may have to answer at once. A Basler acA4024-8gm stopped
+/// answering, until it was reset, when it had about 130 of them. A BFS-PGE-120S4M takes
+/// about 32 and drops the rest.
+pub(super) const MAX_UNANSWERED: usize = 24;
+
+/// `PACKET_RESEND`, the status of a packet that is sent again.
+const STATUS_RESENT: u16 = 0x0100;
+
+/// After so long without an answer one more request goes out, to see whether the camera
+/// answers again.
+const NO_ANSWER: Duration = Duration::from_millis(50);
+
+/// Requests on the list of [`Unanswered`] at most. A camera that answers none for good
+/// would make it grow without end.
+const LONGEST_LIST: usize = 4 * MAX_UNANSWERED;
+
+/// The requests that the camera still has to answer, in the order they were sent.
+///
+/// The cameras tried so far, two Blackfly S models and an acA4024-8gm, answer them in
+/// that order. So an answer to one of them, a refusal too, shows that the camera is done
+/// with those before, whether their answers came or were lost.
+///
+/// Some cameras mark the packets they send again (`PACKET_RESEND`, a Blackfly S does),
+/// others do not. Where none is marked, any packet that was asked for passes for an
+/// answer, also one that is only late.
+#[derive(Debug, Default)]
+pub(super) struct Unanswered {
+    requests: VecDeque<ResendRequest>,
+    /// The camera has marked a packet.
+    marks: bool,
+    /// When the last answer came, or the first of these requests or the last one over
+    /// [`MAX_UNANSWERED`] was sent.
+    since: Option<Instant>,
+}
+
+impl Unanswered {
+    /// Whether the next request has to wait at `now`.
+    fn is_full(&self, now: Instant) -> bool {
+        let answers = |since| now.saturating_duration_since(since) < NO_ANSWER;
+        self.requests.len() >= MAX_UNANSWERED && self.since.is_some_and(answers)
+    }
+
+    /// `request` goes out at `now`.
+    fn sent(&mut self, request: ResendRequest, now: Instant) {
+        if self.requests.is_empty() || self.requests.len() >= MAX_UNANSWERED {
+            self.since = Some(now);
+        }
+        if self.requests.len() >= LONGEST_LIST {
+            self.requests.pop_front();
+        }
+        self.requests.push_back(request);
+    }
+
+    /// Packet `id` of block `block_id` came at `now`, or the camera's word that it cannot
+    /// send it. `status` is the packet's.
+    pub(super) fn came(&mut self, block_id: u64, id: u32, status: u16, now: Instant) {
+        self.marks |= status == STATUS_RESENT;
+        if status == 0 && self.marks {
+            return;
+        }
+        let asks_for =
+            |r: &ResendRequest| r.block_id == block_id && (r.first..=r.last).contains(&id);
+        if let Some(at) = self.requests.iter().position(asks_for) {
+            // One for several packets is answered with the last of them.
+            let done = at + usize::from(self.requests[at].last == id);
+            self.requests.drain(..done);
+            self.since = Some(now);
+        }
+    }
+}
+
 /// The leader's packet id.
 const LEADER: u32 = 0;
 
@@ -107,6 +182,9 @@ struct Gap {
     /// How long the last request may take to be answered: as long as until another
     /// one would follow.
     awaited_until: Option<Instant>,
+    /// Set once a request has had to wait for its turn ([`Unanswered`]): when the time for
+    /// all of them would have been over without that. None follows then.
+    ends: Option<Instant>,
 }
 
 impl Gap {
@@ -179,6 +257,7 @@ impl ResendState {
                     requests: 0,
                     due: Some(now + delay),
                     awaited_until: None,
+                    ends: None,
                 });
             }
             self.frontier = id.saturating_add(1);
@@ -234,6 +313,7 @@ impl ResendState {
             requests: 0,
             due: Some(due),
             awaited_until: None,
+            ends: None,
         };
         // The gaps not asked for yet, and those due again, need their share.
         let waiting = self
@@ -321,6 +401,7 @@ impl ResendState {
                     requests: 0,
                     due: Some(due),
                     awaited_until: None,
+                    ends: None,
                 }),
             }
             self.frontier = self.frontier.max(id.saturating_add(1));
@@ -366,13 +447,15 @@ impl ResendState {
     }
 
     /// Append the requests due at `now` for block `block_id`, whose packets —
-    /// leader and trailer included — number `packets`.
+    /// leader and trailer included — number `packets`. Those that have to wait for the
+    /// `unanswered` ones stay due.
     pub(super) fn due(
         &mut self,
         now: Instant,
         config: &ResendConfig,
         packets: u64,
         block: (u64, bool),
+        unanswered: &mut Unanswered,
         out: &mut Vec<ResendRequest>,
     ) -> Due {
         let mut done = Due::default();
@@ -389,6 +472,16 @@ impl ResendState {
                 continue;
             };
             if self.leader_waits && gap.first == LEADER {
+                continue;
+            }
+            if gap.ends.is_some_and(|ends| now >= ends) {
+                gap.due = None;
+                continue;
+            }
+            if unanswered.is_full(now) {
+                let left = config.max_requests.saturating_sub(gap.requests);
+                let time = config.retry_interval.saturating_mul(left);
+                gap.ends = gap.ends.or_else(|| due.checked_add(time));
                 continue;
             }
             let len = gap.len();
@@ -408,12 +501,14 @@ impl ResendState {
             let next = (due + config.retry_interval).max(now + config.retry_interval / 2);
             gap.due = (gap.requests < config.max_requests).then_some(next);
             gap.awaited_until = Some(next);
-            out.push(ResendRequest {
+            let request = ResendRequest {
                 block_id: block.0,
                 first: gap.first,
                 last: gap.last,
                 extended_ids: block.1,
-            });
+            };
+            unanswered.sent(request, now);
+            out.push(request);
         }
         done
     }
@@ -439,8 +534,111 @@ mod tests {
 
     fn due(state: &mut ResendState, at: Instant, packets: u64) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
-        state.due(at, &config(), packets, (7, false), &mut out);
+        let none = &mut Unanswered::default();
+        state.due(at, &config(), packets, (7, false), none, &mut out);
         out.iter().map(|r| (r.first, r.last)).collect()
+    }
+
+    /// `count` requests for one packet each, sent at `at`: 2, 4, 6 and so on, of block 5.
+    fn one_by_one(count: usize, at: Instant) -> Unanswered {
+        let mut unanswered = Unanswered::default();
+        for id in (2..).step_by(2).take(count) {
+            unanswered.sent(request(5, id, id), at);
+        }
+        unanswered
+    }
+
+    fn request(block_id: u64, first: u32, last: u32) -> ResendRequest {
+        ResendRequest {
+            block_id,
+            first,
+            last,
+            extended_ids: false,
+        }
+    }
+
+    /// The camera answers one request after the other. So an answer settles the requests
+    /// before it, and a range is answered with its last packet.
+    #[test]
+    fn an_answer_settles_the_requests_before_it() {
+        let t0 = Instant::now();
+        let mut unanswered = Unanswered::default();
+        for (block_id, first, last) in [(5, 10, 10), (5, 20, 29), (5, 40, 40), (6, 10, 10)] {
+            unanswered.sent(request(block_id, first, last), t0);
+        }
+        for (block_id, id, left) in [
+            (5, 11, 4),
+            (7, 10, 4),
+            (5, 20, 3),
+            (5, 28, 3),
+            (5, 10, 3),
+            (5, 29, 2),
+            (6, 10, 0),
+        ] {
+            unanswered.came(block_id, id, 0, t0);
+            let case = format!("packet {id} of block {block_id}");
+            assert_eq!(unanswered.requests.len(), left, "{case}");
+        }
+    }
+
+    /// Once a camera has marked a packet, one without a mark is only late. A refusal is an
+    /// answer in any case.
+    #[test]
+    fn a_late_packet_settles_nothing_where_the_camera_marks_its_answers() {
+        let t0 = Instant::now();
+        let mut unanswered = one_by_one(5, t0);
+        for (id, status, left) in [
+            (2, 0, 4),
+            (4, STATUS_RESENT, 3),
+            (8, 0, 3),
+            (6, 0x800C, 2),
+            (10, 0, 2),
+            (10, STATUS_RESENT, 0),
+        ] {
+            unanswered.came(5, id, status, t0);
+            assert_eq!(unanswered.requests.len(), left, "packet {id}, {status:#x}");
+        }
+    }
+
+    /// Where no answer comes, one more request goes out every 50 ms.
+    #[test]
+    fn one_more_request_goes_out_after_a_while_without_an_answer() {
+        let t0 = Instant::now();
+        let mut unanswered = one_by_one(MAX_UNANSWERED, t0);
+        let full =
+            |unanswered: &Unanswered, ms: [u32; 3]| ms.map(|ms| unanswered.is_full(t0 + ms * MS));
+        assert_eq!(full(&unanswered, [0, 49, 50]), [true, true, false]);
+        unanswered.sent(request(5, 100, 100), t0 + 51 * MS);
+        assert_eq!(full(&unanswered, [51, 100, 101]), [true, true, false]);
+        // An answer is a sign of life. 25 requests wait then, so one answer is not enough.
+        unanswered.came(5, 2, 0, t0 + 120 * MS);
+        assert_eq!(full(&unanswered, [120, 169, 170]), [true, true, false]);
+        unanswered.came(5, 4, 0, t0 + 121 * MS);
+        assert_eq!(full(&unanswered, [121, 122, 170]), [false; 3]);
+        // The time counts from when the first one is sent.
+        let mut unanswered = one_by_one(MAX_UNANSWERED, t0 + 60 * MS);
+        assert_eq!(full(&unanswered, [60, 109, 110]), [true, true, false]);
+        // A camera that never answers again does not get more than one either, and the
+        // list ends somewhere.
+        for n in 1..500 {
+            let at = t0 + (60 + n * 50) * MS;
+            assert!(!unanswered.is_full(at));
+            unanswered.sent(request(5, 100, 100), at);
+            assert!(unanswered.is_full(at));
+        }
+        assert_eq!(unanswered.requests.len(), LONGEST_LIST);
+    }
+
+    /// The oldest request is repeated after 50 ms without an answer. An answer that comes
+    /// then may be for the first of the two, and settles nothing that was sent in between.
+    #[test]
+    fn a_late_answer_settles_only_the_oldest_request() {
+        let t0 = Instant::now();
+        let mut unanswered = one_by_one(MAX_UNANSWERED, t0);
+        unanswered.sent(request(5, 2, 2), t0 + 50 * MS);
+        unanswered.came(5, 2, 0, t0 + 55 * MS);
+        assert_eq!(unanswered.requests.len(), MAX_UNANSWERED);
+        assert_eq!(unanswered.requests[0], request(5, 4, 4));
     }
 
     /// Packets 3 and 4 are overtaken by 5: one gap, asked for as one range
@@ -564,7 +762,8 @@ mod tests {
             let mut asked = Vec::new();
             for ms in late..late + 40 {
                 let mut out = Vec::new();
-                state.due(t0 + ms * MS, &config(), 40, (1, false), &mut out);
+                let none = &mut Unanswered::default();
+                state.due(t0 + ms * MS, &config(), 40, (1, false), none, &mut out);
                 asked.extend(out.iter().map(|_| ms));
             }
             assert_eq!(asked[..2], [late, next], "first asked for after {late} ms");
@@ -598,7 +797,8 @@ mod tests {
         }
         // 19 single-packet gaps in a 40-packet block: 10 may be asked for.
         let mut out = Vec::new();
-        let done = state.due(t0 + 2 * MS, &config(), 40, (7, false), &mut out);
+        let none = &mut Unanswered::default();
+        let done = state.due(t0 + 2 * MS, &config(), 40, (7, false), none, &mut out);
         assert_eq!(out.len(), 10);
         assert_eq!(
             done,

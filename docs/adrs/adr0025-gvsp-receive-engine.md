@@ -510,6 +510,44 @@ asked for at most once if a block takes 12 to 44 ms, and not at all if it takes 
 pauses between them, a block of less than 12 ms stays incomplete if its first data packet
 is lost with the leader, because then it is not clear that there was a pause.
 
+**2026-12-29 amendment (SR-39, #275):** a stream sends the camera at most 24 resend
+requests at a time, apart from two cases below. With larger limits than the defaults, heavy
+loss could send a camera more than it takes. A Basler acA4024-8gm (firmware V2.1-0) stops
+answering, until it is reset, when about 130 of them wait: after 125 in a row it went on,
+after 135 it did not. A BFS-PGE-120S4M (firmware 2209.0.185.0) takes about 32 and drops the
+rest.
+
+The stream keeps a list of the requests that are not answered yet (`Unanswered`). A
+BFS-PGE-31S4M, a BFS-PGE-120S4M and the Basler answer them in the order they were sent. So
+an answer to one of them, or a refusal, also settles all before it, whether their answers
+came or were lost. While 24 are on the list, the next ones wait, for all blocks of the
+stream together. A request for several packets in a row counts as one.
+
+A FLIR Blackfly S marks the packets it sends again (`PACKET_RESEND`, 0x0100). Once a camera
+has marked one, a packet without the mark settles nothing: it is only late. The Basler
+marks none. There every packet that was asked for passes for an answer, also one that is
+only late. All requests before it then count as answered, and the camera can get more
+than 24.
+
+After 50 ms without an answer one more request goes out, to see whether the camera answers
+again. The others stay on the list: where nothing gets through for a while, the camera may
+still have every one of them. So a camera that answers nothing gets 20 requests a second
+for as long as packets are missing. The list keeps the last 96.
+
+Waiting does not hold a silent block open. Once the time for all requests for a packet
+would have been over without the wait, no more are sent for it. The last one sent still
+gets its time to be answered, so a block can close later than before by up to the time
+between two requests.
+
+Measured on the Basler, with frames of 2048x1536 at 40 MB/s, 40% of all packets dropped,
+repeated ones too, and the limits of the example in the user guide (a budget of 1, ten
+requests, 40 ms apart), 25 seconds a run: without this rule it stopped answering in 5 of 6
+runs, with it in none of 6. With 40 requests, 5 ms apart, and 90% dropped it was 2 of 2 and
+none of 2. Complete were 64 of 460 frames with it and 54 of 666 without in the first case,
+and none in the second. With the default limits we saw no difference: of the frames of
+640x480 from two BFS-PGE-31S4M, with 10% dropped, 10,337 of 10,581 were complete without
+the rule and 10,344 of 10,584 with it.
+
 **2026-12-29 amendment (SR-40, #278):** opening a stream closes the camera's stream channel
 first: `GevSCPHostPort` gets 0, then `GevSCDA` and the new port. Until now nothing ever
 wrote that 0. So a Blackfly S that had stopped sending, as described above, stayed silent

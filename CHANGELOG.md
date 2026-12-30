@@ -69,7 +69,7 @@ release opens with what to read before upgrading.
   They come right before the end of a frame. So while a frame is being sent, a packet
   that the camera marks as sent again now waits until more data of that frame have
   come. If the frame ends instead, the packet is dropped, counted in
-  `packets_ignored_untrusted`, and asked for once more if the limits allow ([#PR]).
+  `packets_ignored_untrusted`, and asked for once more if the limits allow ([#286]).
 - **The packet-size probe settles on a multiple of 4 bytes.** It could end at a
   size such as 6639, for example when a test packet was lost. A FLIR Blackfly S
   then sends shifted image data once it has sent a packet again, and the frame
@@ -85,6 +85,7 @@ release opens with what to read before upgrading.
 [#278]: https://github.com/VitalyVorobyev/viva-genicam/issues/278
 [#282]: https://github.com/VitalyVorobyev/viva-genicam/pull/282
 [#283]: https://github.com/VitalyVorobyev/viva-genicam/pull/283
+[#286]: https://github.com/VitalyVorobyev/viva-genicam/pull/286
 
 ## Releases
 

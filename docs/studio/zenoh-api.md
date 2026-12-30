@@ -341,7 +341,7 @@ saves and restores it on its camera; the client reads and writes the file.
   once the camera has stopped, carries none, and a client keeps the last
   counters it had.
 - **Counters:** `StreamCounters` is `viva_genicam::StreamStats` on the wire,
-  with the six reasons a packet goes unused summed into `packets_ignored`
+  with the seven reasons a packet goes unused summed into `packets_ignored`
   (`StreamStats::packets_ignored`) and the elapsed time in milliseconds.
   `frames_incomplete + frames_missed + frames_backpressure` is
   `StreamStats::frames_lost`. On USB3 Vision `packets_received` counts bulk

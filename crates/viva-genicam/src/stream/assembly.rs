@@ -37,11 +37,16 @@
 //!   may ask for longer than the default block timeout, the block waits for the
 //!   last request. A timeout that the application set holds, and so does the
 //!   limit on blocks in flight.
+//! - **Sent again.** Right before the end of a block a FLIR Blackfly S sends some packets
+//!   again with wrong bytes, and most of them look like good ones (SR-37). So while a block
+//!   is being sent, a data packet that is marked as sent again is held back until more of
+//!   that block has come. If the block ends instead, the packet is dropped and asked for
+//!   once more ([`Assembler::hold_back`]). Between two blocks it is used at once.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::resend::{Answer, ResendConfig, ResendRequest, ResendState, Unanswered};
+use super::resend::{Answer, ResendConfig, ResendRequest, ResendState, STATUS_RESENT, Unanswered};
 use super::stats::{IgnoredPacket, StreamStatsAccumulator};
 use bytes::Bytes;
 use tracing::{debug, warn};
@@ -95,6 +100,13 @@ pub(crate) const ESTIMATE_CAP: usize = 256 << 20;
 
 /// Bit 15 of a GVSP status: an error.
 const STATUS_ERROR: u16 = 0x8000;
+
+/// How many packets that are sent again in a row are held back, counted from the last new
+/// one. In 24 recordings with 10% of the packets dropped, the first that a Blackfly S sent
+/// again between the last data packet of a block and its trailer was wrong 1,394 of 1,415
+/// times, the second 12 of 405, the third 1 of 346 and a later one never (518). A few more are
+/// held back because the count starts too early where a new packet is lost.
+const DOUBTFUL: u32 = 8;
 
 /// Image bytes one data packet carries at `packet_size` with a `header_len`
 /// GVSP header.
@@ -539,6 +551,14 @@ fn resend_answer(status: u16) -> Option<Option<Answer>> {
     }
 }
 
+/// A packet that is held back, see [`Assembler::hold_back`].
+struct HeldBack {
+    arrived: Instant,
+    block_id: u64,
+    packet_id: u32,
+    datagram: Vec<u8>,
+}
+
 /// Assembles GVSP blocks from datagrams. See the module documentation.
 pub(crate) struct Assembler {
     config: AssemblyConfig,
@@ -550,7 +570,14 @@ pub(crate) struct Assembler {
     ended: bool,
     /// When the last packet of any kind came.
     last_packet: Option<Instant>,
+    /// Nothing has come for [`PAUSE`], and since then neither new data of that block nor
+    /// another block: it is over, whether its trailer came or not.
+    paused: bool,
     unanswered: Unanswered,
+    /// Packets sent again since the last new one.
+    sent_again: u32,
+    /// The first [`DOUBTFUL`] of them, in the order they arrived.
+    held_back: Vec<HeldBack>,
     spare_bitmaps: Vec<PacketBitmap>,
     largest_estimate: usize,
     warned: Warned,
@@ -574,7 +601,10 @@ impl Assembler {
             last_block_id: None,
             ended: false,
             last_packet: None,
+            paused: false,
             unanswered: Unanswered::default(),
+            sent_again: 0,
+            held_back: Vec::new(),
             spare_bitmaps: Vec::new(),
             largest_estimate: 0,
             warned: Warned::default(),
@@ -615,9 +645,124 @@ impl Assembler {
             let (block_id, id) = (header.block_id, header.packet_id);
             self.unanswered.came(block_id, id, header.status, now);
         }
+        let resent = header.is_some_and(|header| header.status == STATUS_RESENT);
+        if resent && self.hold_back(datagram, now) {
+            return;
+        }
+        let before = self.progress();
+        // This one first: it may be another copy of one that is held back, and a better one.
+        self.assemble(datagram, last_packet, now, out);
+        if self.progress() == before {
+            return;
+        }
+        self.sent_again = 0;
+        if self.ended {
+            // Not at once: the next block may start now, and some cameras do not take a
+            // request well then.
+            self.drop_held_back(now.checked_add(self.config.resend.delay));
+            return;
+        }
+        // The camera has sent more of the block, so what is held back is good.
+        self.paused = false;
+        for good in std::mem::take(&mut self.held_back) {
+            self.assemble(&good.datagram, last_packet, good.arrived, out);
+        }
+    }
+
+    /// How far the camera is: the newest block, the last of its packets that came for the
+    /// first time, and whether its trailer has come.
+    fn progress(&self) -> (Option<u64>, Option<u32>, bool) {
+        let newest = self.last_block_id;
+        let mut blocks = self.in_flight.iter().rev();
+        let block = blocks.find(|block| Some(block.block_id) == newest);
+        (newest, block.map(|block| block.streamed.0), self.ended)
+    }
+
+    /// Hold back `datagram`, which is marked as sent again, if its block lacks the data and
+    /// the newest block is not over yet. Returns whether it is held back.
+    ///
+    /// Of the packets that a FLIR Blackfly S sent again right before the trailer or the next
+    /// block, 555 of 1,292 had wrong bytes. With more data of the block after them it was none
+    /// of 163,427. After the trailer it was none of 25,179, and six in about a day of other
+    /// recordings (ADR-0025, 2026-12-30 amendment).
+    fn hold_back(&mut self, datagram: &[u8], now: Instant) -> bool {
+        self.sent_again = self.sent_again.saturating_add(1);
+        if self.ended || self.paused || self.sent_again > DOUBTFUL {
+            return false;
+        }
+        // One that is dropped could not be asked for once more.
+        if !self.config.resend.enabled {
+            return false;
+        }
+        let Ok(packet) = parse_packet_ref(datagram) else {
+            return false;
+        };
+        // An empty one is not an arrival: it is still missing.
+        if !matches!(packet.content, GvspContent::Payload(data) if !data.is_empty()) {
+            return false;
+        }
+        let (block_id, packet_id) = (packet.header.block_id, packet.header.packet_id);
+        let block = self.in_flight.iter_mut().find(|b| b.block_id == block_id);
+        let Some(block) = block else {
+            return false;
+        };
+        let resend = block.resend.as_mut();
+        if !resend.is_some_and(|resend| resend.held_back(packet_id)) {
+            return false;
+        }
+        block.last_packet = now;
+        let same = |held: &HeldBack| (held.block_id, held.packet_id) == (block_id, packet_id);
+        if self.held_back.iter().any(same) {
+            self.stats.record_duplicate_packet();
+            return true;
+        }
+        self.held_back.push(HeldBack {
+            arrived: now,
+            block_id,
+            packet_id,
+            datagram: datagram.to_vec(),
+        });
+        true
+    }
+
+    /// The newest block is over, and what is held back came right before its end. Drop it,
+    /// and ask for it once more from `due` on; never if that is `None`.
+    fn drop_held_back(&mut self, due: Option<Instant>) {
+        let max_requests = self.config.resend.max_requests;
+        for dropped in std::mem::take(&mut self.held_back) {
+            let (block_id, packet_id) = (dropped.block_id, dropped.packet_id);
+            debug!(
+                block_id,
+                packet_id, "dropping a packet sent again that may have wrong bytes"
+            );
+            self.stats.record_ignored_packet(IgnoredPacket::Untrusted);
+            let block = self.in_flight.iter_mut().find(|b| b.block_id == block_id);
+            if let Some(resend) = block.and_then(|block| block.resend.as_mut()) {
+                resend.dropped(packet_id, due, max_requests);
+            }
+        }
+    }
+
+    /// Nothing waits in the socket at `now`. After a pause the newest block is over, also if
+    /// its trailer is lost.
+    pub(crate) fn settle(&mut self, now: Instant) {
+        if self.last_packet.is_some_and(|at| at + PAUSE <= now) {
+            self.paused = true;
+            self.drop_held_back(Some(now));
+        }
+    }
+
+    /// Place one datagram that arrived at `now`, after another at `last_packet`.
+    fn assemble(
+        &mut self,
+        datagram: &[u8],
+        last_packet: Option<Instant>,
+        now: Instant,
+        out: &mut Vec<AssembledBlock>,
+    ) {
         // A camera that cannot resend a packet answers with a bare header, so
         // the status is read before anything else is parsed.
-        if let Some(header) = header
+        if let Ok(header) = parse_header(datagram)
             && let Some(answer) = resend_answer(header.status)
         {
             // A final refusal brings nothing, so it does not keep the block open:
@@ -676,7 +821,8 @@ impl Assembler {
         };
         self.ended |= is_trailer && self.last_block_id == Some(header.block_id);
         let block = &mut self.in_flight[index];
-        block.last_packet = now;
+        // One that was held back is older than the packet that showed it to be good.
+        block.last_packet = block.last_packet.max(now);
         match block.resolved {
             // Every packet of a complete block is in; this one is a repeat.
             Some(Resolution::Frame(FrameStatus::Complete)) => {
@@ -977,6 +1123,8 @@ impl Assembler {
         }
 
         self.ended = false;
+        // The one before is over, trailer or not.
+        self.drop_held_back(Some(now));
 
         // The in-flight limit: the oldest block gives way, closed with
         // whatever it has.
@@ -1529,6 +1677,7 @@ mod tests {
 
     fn poll(asm: &mut Assembler, at: Instant) -> Vec<AssembledBlock> {
         let mut out = Vec::new();
+        asm.settle(at);
         asm.poll(at, &mut out);
         out
     }
@@ -3539,6 +3688,9 @@ mod tests {
             assert!(due(&mut asm, t0 + 60 * MS).is_empty());
             feed(&mut asm, &next_leader(6), t0 + 60 * MS);
             assert!(due(&mut asm, t0 + 70 * MS).is_empty());
+            // Nor does a block without losses need it.
+            feed(&mut asm, &ten_packets(7), t0 + 70 * MS);
+            assert!(asm.ended);
         }
     }
 
@@ -4458,6 +4610,330 @@ mod tests {
         datagrams[2].bytes[0] = 0x01;
         let out = feed(&mut asm, &datagrams, Instant::now());
         assert_eq!(out[0].status, FrameStatus::Complete);
+    }
+
+    /// Packet `id` of a block, sent again by a camera that marks such packets.
+    fn sent_again(datagrams: &[Datagram], id: usize) -> Datagram {
+        let mut datagram = datagrams[id].clone();
+        datagram.bytes[..2].copy_from_slice(&STATUS_RESENT.to_be_bytes());
+        datagram
+    }
+
+    /// The same, spoiled as by a Blackfly S: after the first bytes comes filler.
+    fn spoiled(datagrams: &[Datagram], id: usize) -> Datagram {
+        let mut datagram = sent_again(datagrams, id);
+        datagram.bytes[20..].fill(0x70);
+        datagram
+    }
+
+    /// The pixels of [`ten_packets`].
+    fn ten_packets_of_pixels() -> Vec<u8> {
+        image(10 * payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE), 91)
+    }
+
+    /// A leader, ten full data packets and a trailer: ids 0 to 11.
+    fn ten_packets(block_id: u64) -> Vec<Datagram> {
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE) as u32;
+        block_datagrams(&spec(block_id, stride, 10), &ten_packets_of_pixels())
+    }
+
+    /// Whether data packet `id` of the oldest block in flight has been placed.
+    fn has(asm: &Assembler, id: usize) -> bool {
+        asm.in_flight[0].bitmap.contains(id - 1)
+    }
+
+    /// A Blackfly S spoils a packet that it sends again where a block ends, without a sign
+    /// of it (SR-37). It is dropped and asked for once more, also if the trailer is lost and
+    /// only the next block shows the end.
+    #[test]
+    fn a_packet_sent_again_where_a_block_ends_is_asked_for_once_more() {
+        let (first, second) = (ten_packets(5), ten_packets(6));
+        let trailers = [Some(first[11].clone()), Some(sent_again(&first, 11)), None];
+        // The next block starts with its leader, or with data if that is lost.
+        for (trailer, start) in trailers.iter().flat_map(|t| [(t, 0), (t, 1)]) {
+            let case = format!("trailer {trailer:?}, start {start}");
+            let (mut asm, stats) = resend_assembler();
+            let t0 = Instant::now();
+            feed(&mut asm, &first[..4], t0);
+            feed(&mut asm, &first[5..=10], t0);
+            assert!(!due(&mut asm, t0 + 2 * MS).is_empty(), "{case}");
+            feed(&mut asm, &[spoiled(&first, 4)], t0 + 3 * MS);
+            feed(&mut asm, trailer.as_slice(), t0 + 3 * MS);
+            let ended = u64::from(trailer.is_some());
+            assert_eq!(stats.snapshot().packets_ignored_untrusted, ended, "{case}");
+            // Not right away: the camera may be starting the next block.
+            assert!(due(&mut asm, t0 + 3 * MS).is_empty(), "{case}");
+            feed(&mut asm, &second[start..=start], t0 + 3 * MS);
+            assert_eq!(stats.snapshot().packets_ignored_untrusted, 1, "{case}");
+            assert!(!has(&asm, 4), "{case}");
+            let asked = due(&mut asm, t0 + 5 * MS);
+            let packet_4 = |r: &ResendRequest| (r.block_id, r.first, r.last) == (5, 4, 4);
+            assert!(asked.iter().any(packet_4), "{case}: {asked:?}");
+            // More data of the block that is being sent prove it good.
+            let mut again = vec![sent_again(&first, 4)];
+            if trailer.is_none() {
+                again.push(sent_again(&first, 11));
+            }
+            assert!(feed(&mut asm, &again, t0 + 6 * MS).is_empty(), "{case}");
+            let out = feed(&mut asm, &second[start + 1..=start + 1], t0 + 6 * MS);
+            assert_eq!(out.len(), 1, "{case}");
+            assert_eq!(out[0].status, FrameStatus::Complete, "{case}");
+            assert!(
+                out[0].payload.as_ref() == ten_packets_of_pixels(),
+                "{case}: wrong pixels"
+            );
+            let snap = stats.snapshot();
+            assert_eq!(snap.resend_recovered, snap.resend_requested, "{case}");
+        }
+    }
+
+    /// Only new data of the block that is being sent prove such a packet good. Where nothing
+    /// more comes, it is dropped after a pause, and what comes then is good.
+    #[test]
+    fn what_proves_a_packet_sent_again() {
+        let first = &ten_packets(5);
+        let mut beyond = first[10].clone();
+        beyond.bytes[5..8].fill(0xFF);
+        for (what, next, good) in [
+            ("the trailer", first[11].clone(), false),
+            ("a refusal", refusal(0x800C, 5, 9), false),
+            ("a packet without data", emptied(&first[10], 10), false),
+            ("another one sent again", sent_again(first, 7), false),
+            ("a second copy of data", first[9].clone(), false),
+            ("data that are only late", first[7].clone(), false),
+            ("a packet far beyond the block", beyond, false),
+            ("new data", first[10].clone(), true),
+            // From a camera that marks every packet.
+            ("new data with the mark", sent_again(first, 10), true),
+        ] {
+            let (mut asm, stats) = resend_assembler();
+            let t0 = Instant::now();
+            feed(&mut asm, &first[..4], t0);
+            feed(&mut asm, &first[5..7], t0);
+            feed(&mut asm, &first[8..10], t0);
+            feed(&mut asm, &[sent_again(first, 4)], t0 + MS);
+            feed(&mut asm, &[next], t0 + 2 * MS);
+            assert_eq!(has(&asm, 4), good, "{what}");
+            let dropped = || stats.snapshot().packets_ignored_untrusted;
+            let doubtful = if what.starts_with("another") { 2 } else { 1 };
+            let doubtful = if good { 0 } else { doubtful };
+            poll(&mut asm, t0 + MS + PAUSE);
+            let at_once = u64::from(what == "the trailer");
+            assert_eq!(dropped(), at_once, "{what}");
+            poll(&mut asm, t0 + 2 * MS + PAUSE);
+            assert_eq!(dropped(), doubtful, "{what}");
+            let late = [sent_again(first, 4), sent_again(first, 7)];
+            feed(&mut asm, &late, t0 + 3 * MS + PAUSE);
+            assert!(has(&asm, 4) && has(&asm, 7), "{what}");
+            assert_eq!(dropped(), doubtful, "{what}");
+        }
+    }
+
+    /// What comes after the trailer is used at once, however soon the next block starts. Where
+    /// short blocks follow each other closely, many come there.
+    #[test]
+    fn what_comes_after_the_trailer_is_good() {
+        let (first, second) = (ten_packets(5), ten_packets(6));
+        for blocks_later in [0, 1] {
+            let (mut asm, _) = resend_assembler();
+            let t0 = Instant::now();
+            feed(&mut asm, &[&first[..4], &first[5..]].concat(), t0);
+            assert!(feed(&mut asm, &second[..12 * blocks_later], t0 + MS).is_empty());
+            let out = feed(&mut asm, &[sent_again(&first, 4)], t0 + 3 * MS);
+            assert_eq!(out.len(), 1 + blocks_later);
+            assert!(out.iter().all(|b| b.status == FrameStatus::Complete));
+        }
+    }
+
+    /// Data of an older block that were on their way for long do not show how far the camera
+    /// is.
+    #[test]
+    fn data_of_an_older_block_prove_nothing() {
+        let (first, second) = (&ten_packets(5), &ten_packets(6));
+        let (mut asm, _) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &first[..4], t0);
+        feed(&mut asm, &first[5..9], t0);
+        feed(&mut asm, &second[..3], t0);
+        feed(&mut asm, &[sent_again(first, 4)], t0);
+        for (next, good) in [(&first[9], false), (&second[3], true)] {
+            feed(&mut asm, std::slice::from_ref(next), t0);
+            assert_eq!(has(&asm, 4), good);
+        }
+    }
+
+    /// A pause that was none: many packets in a row were lost, and the camera goes on, with
+    /// the block or with the next one. What is sent again after that needs proof as before.
+    #[test]
+    fn a_pause_is_over_when_the_camera_goes_on() {
+        let (first, second) = (&ten_packets(5), &ten_packets(6));
+        for next in [&first[9..=10], &second[..1], &second[1..2]] {
+            let (mut asm, _) = resend_assembler();
+            let t0 = Instant::now();
+            feed(&mut asm, &first[..4], t0);
+            feed(&mut asm, &first[5..7], t0);
+            poll(&mut asm, t0 + PAUSE);
+            feed(&mut asm, next, t0 + 2 * PAUSE);
+            feed(&mut asm, &[sent_again(first, 4)], t0 + 2 * PAUSE);
+            assert!(!has(&asm, 4));
+        }
+    }
+
+    /// The end of a block is lost with its trailer, and comes after a pause. All of it is
+    /// good, so one request is enough.
+    #[test]
+    fn a_lost_end_that_comes_after_a_pause_is_good() {
+        let first = &ten_packets(5);
+        let (mut asm, _) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &first[..=8], t0);
+        poll(&mut asm, t0 + PAUSE);
+        let half = t0 + DEFAULT_BLOCK_TIMEOUT / 2;
+        let asked = due(&mut asm, half);
+        assert_eq!((asked.len(), asked[0].first, asked[0].last), (1, 9, 11));
+        let out = feed(
+            &mut asm,
+            &[9, 10, 11].map(|id| sent_again(first, id)),
+            half + MS,
+        );
+        assert_eq!((out.len(), out[0].status), (1, FrameStatus::Complete));
+    }
+
+    /// While they are held back they are there: they are not asked for again, however long
+    /// that is. Dropped, they go out as one request, as before.
+    #[test]
+    fn packets_held_back_are_not_asked_for_again() {
+        for block_ends in [false, true] {
+            let mut asm = patient_assembler(1.0);
+            let first = ten_packets(5);
+            let t0 = Instant::now();
+            feed(&mut asm, &first[..4], t0);
+            feed(&mut asm, &first[8..10], t0);
+            let ids = |out: Vec<ResendRequest>| -> Vec<_> {
+                out.iter().map(|r| (r.first, r.last)).collect()
+            };
+            assert_eq!(ids(due(&mut asm, t0 + 2 * MS)), [(4, 7)]);
+            let answers = [4, 5, 6, 7].map(|id| sent_again(&first, id));
+            feed(&mut asm, &answers, t0 + 3 * MS);
+            // Their next request would be due at 42 ms.
+            assert!((3..49).all(|ms| due(&mut asm, t0 + ms * MS).is_empty()));
+            if block_ends {
+                assert!(feed(&mut asm, &first[11..], t0 + 49 * MS).is_empty());
+                assert_eq!(ids(due(&mut asm, t0 + 51 * MS)), [(4, 7), (10, 10)]);
+            } else {
+                assert_eq!(feed(&mut asm, &first[10..], t0 + 49 * MS).len(), 1);
+            }
+        }
+    }
+
+    /// A camera may answer with a packet without data. It is not held back, and the packet is
+    /// asked for once more.
+    #[test]
+    fn an_empty_answer_is_not_held_back() {
+        let first = ten_packets(5);
+        let (mut asm, _) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &first[..4], t0);
+        feed(&mut asm, &first[5..=9], t0);
+        assert_eq!(due(&mut asm, t0 + 2 * MS).len(), 1);
+        let mut empty = first.clone();
+        empty[4] = emptied(&first[4], 4);
+        feed(&mut asm, &[sent_again(&empty, 4)], t0 + 3 * MS);
+        assert!(asm.held_back.is_empty());
+        let asked = due(&mut asm, t0 + 22 * MS);
+        assert_eq!((asked.len(), asked[0].first, asked[0].last), (1, 4, 4));
+    }
+
+    /// Where the application has turned resend off since, an answer that still comes is used
+    /// at once: no other would come.
+    #[test]
+    fn nothing_is_held_back_once_resend_is_off() {
+        let first = ten_packets(5);
+        let (mut asm, _) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &first[..4], t0);
+        feed(&mut asm, &first[5..=10], t0);
+        let mut config = asm.config();
+        config.resend.enabled = false;
+        asm.set_config(config);
+        feed(&mut asm, &[sent_again(&first, 4)], t0 + 3 * MS);
+        assert_eq!(feed(&mut asm, &first[11..], t0 + 3 * MS).len(), 1);
+    }
+
+    /// If the packet itself comes while another copy of it is held back, that one is taken.
+    #[test]
+    fn a_first_copy_is_better_than_one_sent_again() {
+        let first = &ten_packets(5);
+        let (mut asm, _) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &first[..9], t0);
+        feed(&mut asm, &first[10..=10], t0);
+        feed(&mut asm, &[spoiled(first, 9)], t0);
+        assert!(feed(&mut asm, &first[9..10], t0).is_empty());
+        let out = feed(&mut asm, &first[11..], t0);
+        assert_eq!((out.len(), out[0].status), (1, FrameStatus::Complete));
+        assert!(out[0].payload.as_ref() == ten_packets_of_pixels());
+    }
+
+    /// Another sender may keep the socket from ever running empty, so that nothing settles
+    /// what is held back. The block closes all the same.
+    #[test]
+    fn a_held_back_packet_does_not_keep_a_block_open() {
+        let first = &ten_packets(5);
+        let (mut asm, _) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &first[..4], t0);
+        feed(&mut asm, &first[5..=10], t0);
+        let mut out = Vec::new();
+        let closed = (1..=200).find(|ms| {
+            if *ms == 80 {
+                feed(&mut asm, &[sent_again(first, 4)], t0 + 80 * MS);
+            }
+            asm.poll(t0 + *ms * MS, &mut out);
+            due(&mut asm, t0 + *ms * MS);
+            !out.is_empty()
+        });
+        // It is the last packet that came.
+        let timeout = 80 * MS + DEFAULT_BLOCK_TIMEOUT;
+        assert_eq!(closed.map(|ms| ms * MS), Some(timeout));
+        assert_eq!(out[0].status, FrameStatus::TrailerMissing);
+    }
+
+    /// What was held back is older than the packet that proved it good. The timeout counts
+    /// from that one.
+    #[test]
+    fn a_packet_that_was_held_back_does_not_set_the_clock_back() {
+        let first = &ten_packets(5);
+        let (mut asm, _) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &first[..4], t0);
+        feed(&mut asm, &first[5..9], t0);
+        feed(&mut asm, &[sent_again(first, 4)], t0 + MS);
+        feed(&mut asm, &first[9..=9], t0 + 4 * MS);
+        assert!(has(&asm, 4));
+        let end = t0 + 4 * MS + DEFAULT_BLOCK_TIMEOUT;
+        assert!(poll(&mut asm, end - MS).is_empty());
+        assert_eq!(poll(&mut asm, end).len(), 1);
+    }
+
+    /// Of several packets sent again in a row only the first eight are held back, each once:
+    /// later ones were always good. A new packet starts the count again.
+    #[test]
+    fn only_the_first_of_a_run_are_held_back() {
+        let first = &ten_packets(5);
+        let (mut asm, stats) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &first[..1], t0);
+        feed(&mut asm, &first[9..=9], t0);
+        let run = [1, 2, 2, 2, 2, 4, 5, 6, 7].map(|id| sent_again(first, id));
+        feed(&mut asm, &run, t0);
+        let placed = |asm: &Assembler| (1..=10).filter(|id| has(asm, *id)).collect::<Vec<_>>();
+        assert_eq!(placed(&asm), [7, 9]);
+        assert_eq!(stats.snapshot().packets_duplicate, 3);
+        feed(&mut asm, &first[10..=10], t0);
+        assert_eq!(placed(&asm), [1, 2, 4, 5, 6, 7, 9, 10]);
+        feed(&mut asm, &[sent_again(first, 3)], t0);
+        assert!(!has(&asm, 3));
     }
 
     /// The camera's "no longer available" is a bare header, here in the

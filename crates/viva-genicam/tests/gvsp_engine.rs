@@ -802,6 +802,71 @@ async fn a_lost_packet_is_asked_for_in_the_standard_layout_and_recovered() {
     );
 }
 
+/// A FLIR Blackfly S can spoil a packet that it sends again right after the last data packet
+/// of a frame, and nothing in it tells (SR-37). It is not used but asked for once more,
+/// whether the trailer comes after it or nothing at all.
+#[tokio::test]
+async fn a_packet_sent_again_right_after_the_last_data_packet_is_not_trusted() {
+    for trailer_is_lost in [false, true] {
+        let (mut h, control) = resend_harness(576, 0);
+        h.stream.set_block_timeout(WAIT);
+        h.stream.set_resend_budget(1.0);
+        // Only a dropped packet is asked for twice.
+        h.stream.set_resend_retry_interval(WAIT);
+        let img = image(64 * 32, 4);
+        // The trailer may be asked for, too.
+        let packet_2_is_asked_for = |block| loop {
+            let (request, _) = control.next(WAIT).expect("a resend request");
+            if (request.block_id, request.first) == (block, 2) {
+                break;
+            }
+        };
+        // If this thread is held up between two sends, the library sees a pause that the
+        // camera did not make. Then the next frame is tried.
+        let (good, trailer) = (1..=50)
+            .find_map(|block| {
+                let spec = BlockSpec::image(block, 64, 32, MONO8, 576);
+                let mut datagrams = block_datagrams(&spec, &img);
+                let trailer = datagrams.pop().expect("a trailer");
+                let last = datagrams.pop().expect("the last data packet");
+                let mut again = datagrams.remove(2); // data packet 2
+                again.bytes[..2].copy_from_slice(&[0x01, 0x00]); // PACKET_RESEND
+                h.send(&datagrams);
+                packet_2_is_asked_for(block);
+                let mut spoiled = again.clone();
+                spoiled.bytes[20..].fill(0x70);
+                let started = Instant::now();
+                h.send(&[last, spoiled]);
+                if !trailer_is_lost {
+                    h.send(std::slice::from_ref(&trailer));
+                }
+                (started.elapsed() < Duration::from_millis(3)).then_some((again, trailer))
+            })
+            .expect("a frame that was sent without a pause");
+        let block = good.block_id;
+        packet_2_is_asked_for(block);
+        h.send(&[good]);
+        if trailer_is_lost {
+            h.send(&[trailer]);
+        }
+
+        let frame = loop {
+            let frame = tokio::time::timeout(WAIT, h.stream.next_frame())
+                .await
+                .expect("the frame completes")
+                .expect("stream error")
+                .expect("stream ended");
+            // One that was held up may come first.
+            if frame.block_id == block {
+                break frame;
+            }
+        };
+        assert_eq!(frame.status, FrameStatus::Complete);
+        assert!(frame.payload.as_ref() == img.as_slice());
+        assert!(h.stream.stats().packets_ignored_untrusted >= 1);
+    }
+}
+
 /// With extended ids the request is 20 bytes, flag `0x10`: channel, reserved,
 /// 32-bit first and last packet ids, then the 64-bit block id.
 #[tokio::test]

@@ -33,6 +33,8 @@
 //!   times in all. A request that had to wait does not put off the next ones.
 //! - **Budget.** A block's requests — retries included — stop once they would
 //!   ask for more than [`ResendConfig::budget`] of its packets.
+//! - **Dropped packets.** One that has come but may have wrong bytes is dropped, and is
+//!   missing again ([`ResendState::dropped`]). The next request for it counts like any other.
 //! - **Waiting requests.** The camera gets [`MAX_UNANSWERED`] requests to answer at a
 //!   time, for all blocks together, and one more for every [`NO_ANSWER`] without an
 //!   answer. The next ones wait for their turn ([`Unanswered`]).
@@ -102,7 +104,7 @@ pub(crate) struct ResendRequest {
 pub(super) const MAX_UNANSWERED: usize = 24;
 
 /// `PACKET_RESEND`, the status of a packet that is sent again.
-const STATUS_RESENT: u16 = 0x0100;
+pub(super) const STATUS_RESENT: u16 = 0x0100;
 
 /// After so long without an answer one more request goes out, to see whether the camera
 /// answers again.
@@ -295,6 +297,49 @@ impl ResendState {
             }
         }
         Some(gap)
+    }
+
+    /// Packet `id` has come and is held back: until it is dropped, it is not asked for again.
+    /// Returns whether it was missing.
+    pub(super) fn held_back(&mut self, id: u32) -> bool {
+        let Some(gap) = self.remove_packet(id) else {
+            return false;
+        };
+        let at = self.gaps.partition_point(|gap| gap.last < id);
+        let (first, last, due) = (id, id, None);
+        self.gaps.insert(
+            at,
+            Gap {
+                first,
+                last,
+                due,
+                ..gap
+            },
+        );
+        true
+    }
+
+    /// Packet `id`, which was held back, is dropped: ask for it again from `due` on, if one of
+    /// its `max_requests` is left, and together with those right before it that have the same
+    /// history. Never if `due` is `None`.
+    pub(super) fn dropped(&mut self, id: u32, due: Option<Instant>, max_requests: u32) {
+        let Some(at) = self.gaps.iter().position(|gap| gap.contains(id)) else {
+            return;
+        };
+        let gap = &mut self.gaps[at];
+        gap.due = due.filter(|_| gap.requests < max_requests);
+        let gap = *gap;
+        if let Some(before) = at.checked_sub(1).map(|at| &mut self.gaps[at])
+            && *before
+                == (Gap {
+                    first: before.first,
+                    last: gap.first.saturating_sub(1),
+                    ..gap
+                })
+        {
+            before.last = gap.last;
+            self.gaps.remove(at);
+        }
     }
 
     /// The block seems to have been sent whole, up to its trailer, packet
@@ -555,6 +600,33 @@ mod tests {
             last,
             extended_ids: false,
         }
+    }
+
+    /// What was held back and is dropped goes out as one request again, at most as often as
+    /// any other gap, and what is between keeps its own time.
+    #[test]
+    fn dropped_packets_are_asked_for_together() {
+        let t0 = Instant::now();
+        let mut state = ResendState::default();
+        state.arrived(0, t0, Duration::ZERO);
+        state.arrived(10, t0, Duration::ZERO);
+        assert_eq!(due(&mut state, t0, 100), [(1, 9)]);
+        for (at, asked) in [
+            (5, vec![(2, 4), (6, 8)]),
+            (10, vec![(2, 4), (6, 8)]),
+            (15, vec![]),
+        ] {
+            for id in [2, 3, 4, 6, 7, 8] {
+                assert!(state.held_back(id));
+            }
+            assert!(due(&mut state, t0 + at * MS, 100).is_empty());
+            for id in [2, 3, 4, 6, 7, 8] {
+                state.dropped(id, Some(t0 + at * MS), DEFAULT_RESEND_MAX_REQUESTS);
+            }
+            assert_eq!(due(&mut state, t0 + at * MS, 100), asked, "after {at} ms");
+        }
+        // One that is not missing is not held back.
+        assert!(!state.held_back(10) && !state.held_back(11));
     }
 
     /// The camera answers one request after the other. So an answer settles the requests

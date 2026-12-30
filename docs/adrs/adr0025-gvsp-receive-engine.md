@@ -569,3 +569,74 @@ there: without it, too, a new stream got at most one frame until the next
 Opening a stream takes one register write longer: about 1.5 ms on the Blackfly S, 3.6 ms on
 the Basler. All four cameras now start each unicast stream with block 1. Before, they went
 on counting from the last one.
+
+**2026-12-30 amendment (SR-37, #284):** while the camera is sending a block, a data packet
+that it marks as sent again (`PACKET_RESEND`, 0x0100) is held back. A FLIR Blackfly S spoils
+some of these packets: from some byte on they hold filler. The id and the status are right,
+and most often the length. So the engine cannot see it, and the block was reported complete.
+One that is cut short was refused already, unless it was the last of its block, and that
+block stayed incomplete.
+
+It happens where a block ends. With 10% of the packets dropped, every packet that came
+again was compared with the camera's test pattern:
+
+| When the packet came | Wrong, two BFS-PGE-31S4M (firmware 2201.0.192.0) | Wrong, BFS-PGE-120S4M (firmware 2209.0.185.0) |
+|---|---|---|
+| right after the last data packet of a block, where the trailer belongs | 541 of 541 | 3 of 3 |
+| any other place, and the next new packet was the trailer or of the next block | 11 of 740 | 0 of 8 |
+| any other place, and the next new packet had more data of that block | 0 of 159,479 | 0 of 3,948 |
+| after the trailer | 0 of 23,424 | 0 of 1,755 |
+
+The block here is the one that the camera was sending at that moment. The packet itself can
+belong to an older one. It is frequent only at a high data rate: of these 555 packets, 479 came
+at a `DeviceLinkThroughputLimit` of 82.7 MB/s, 76 at 60 MB/s and none at 30 MB/s.
+
+So while the newest block is being sent, a marked packet that was missing waits for the next
+new one, which is sent for the first time, and that decides:
+
+- If it has more data of the newest block, what was held back is good.
+- If it is the trailer or belongs to the next block, what was held back is dropped, and
+  asked for once more. The same happens if nothing comes for 5 ms, as the trailer may be
+  lost. The next request counts against the limits like any other.
+
+Of several marked packets in a row, only the first eight wait. In 24 recordings of a minute
+each, with 10% of the packets dropped and nearly all at 60 or 82.7 MB/s, the first one
+between the last data packet of a block and its trailer was wrong 1,394 of 1,415 times, the
+second 12 of 405, the third 1 of 346 and a later one never (518). A few more wait because the
+count starts too early where a new packet is lost.
+
+What comes after the trailer, or after those 5 ms, is used at once, until the next block
+starts.
+
+It cannot notice every wrong packet:
+
+- One that comes for the first time has no mark. A BFS-PGE-120S4M that gets a request
+  right after a leader at times sends the wrong pixels for the rest of that block, and the
+  engine avoids that moment (2026-12-26 amendment for #260).
+- Where cameras send more than their link carries, more wrong packets look good: some come
+  for the first time, also from a BFS-PGE-31S4M, and some have the mark but come in the
+  middle of a block. With two BFS-PGE-31S4M that both sent at 82.7 MB/s over one 1 Gb/s
+  link, with the limits of the example in the user guide and packets dropped on purpose,
+  too, 0 of 2,409 complete blocks had wrong pixels with the rule and 26 of 2,671 without
+  it. With an earlier form of the rule it was 1 of 1,607.
+- One that comes after a trailer is used. In about a day of recordings at 30 MB/s, among
+  more than 40 million packets that were sent again, we found six wrong ones there, each
+  right before the leader of the next block. An earlier form held back what came after a
+  trailer for 1 ms. But then more blocks stayed incomplete if they were short and followed
+  each other closely: with a BFS-PGE-31S4M at 369 blocks of 640x128 a second and 2% of the
+  packets dropped, it was 4.7% with that wait, 3.0% without it and 2.7% without the rule.
+- A stream that does not ask for lost packets itself uses all that come.
+
+Measured with 10% of all packets dropped, repeated ones too, streams of six blocks of
+640x480 `Mono16` at 82.7 MB/s and the default limits: on the two BFS-PGE-31S4M, 157 of
+6,837 complete blocks had wrong pixels without the rule and 0 of 7,019 with it; on the
+BFS-PGE-120S4M 4 of 1,039 and 0 of 1,037. On the BFS-PGE-31S4M, 6,837 of 14,850 blocks
+were complete without it and 7,019 of 14,862 with it.
+
+The price: the rule also drops good packets, and the next request counts against the
+limits. With one block per trigger, on the two BFS-PGE-31S4M, 3.5% of 9,000 blocks stayed
+incomplete instead of 2.5%; at 30 MB/s there was no such difference. Still, more of all
+blocks were right with it: 96.7% instead of 95.3% in the 5,400 whose pixels we compared.
+Where the two cameras sent more than their link carries, fewer were: 11.1% instead of
+12.4%. A camera that does not mark what it sends again, such as a Basler acA4024-8gm, is
+not affected.

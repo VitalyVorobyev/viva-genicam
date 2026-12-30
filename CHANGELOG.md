@@ -64,6 +64,12 @@ release opens with what to read before upgrading.
 - **Packets lost at the end of a frame are asked for again**, the trailer
   included. Nothing after them in the frame showed that they were missing, so
   it ended as `TrailerMissing` without a request ([#272]).
+- **Most of the packets that a FLIR Blackfly S sends again with wrong bytes are no
+  longer used.** A frame with such a packet counted as complete, with wrong pixels.
+  They come right before the end of a frame. So while a frame is being sent, a packet
+  that the camera marks as sent again now waits until more data of that frame have
+  come. If the frame ends instead, the packet is dropped, counted in
+  `packets_ignored_untrusted`, and asked for once more if the limits allow ([#PR]).
 - **The packet-size probe settles on a multiple of 4 bytes.** It could end at a
   size such as 6639, for example when a test packet was lost. A FLIR Blackfly S
   then sends shifted image data once it has sent a packet again, and the frame

@@ -351,8 +351,9 @@ So `frames_complete + frames_incomplete + frames_missed + frames_backpressure`
 is the number of frames the camera sent; `frames_lost()` is everything but the
 first. The packet counters say why: `packets_missing`, `packets_duplicate`, and
 `packets_ignored_*` for what arrived and could not be used (late, out of range,
-malformed, an unsupported payload type, an error status, or sent from an
-address that is not the camera's). `packets_size_mismatch` above zero means
+malformed, an unsupported payload type, an error status, sent from an
+address that is not the camera's, or sent again and not to be trusted, see
+[§4.6](#46-packet-resend)). `packets_size_mismatch` above zero means
 the camera and the host disagree about the packet size — retry with
 `--packet-size 1500`. On the command line, `resend=` shows requested,
 recovered and unavailable, and `budget_spent=` the frames that ran out of
@@ -407,6 +408,13 @@ pauses of 5 ms or more between its frames. A FLIR Blackfly S stops sending when 
 asked for the leader of a frame that it no longer has, until a new unicast stream is
 opened. So where frames follow each other closely, a frame whose leader is lost may
 stay incomplete.
+
+A Blackfly S also sends some packets again with wrong bytes, right before the end of a
+frame, and most of them look like good ones. So while a frame is being sent, a packet that
+the camera marks as sent again waits until more data of that frame have come. If the frame
+ends instead, the packet is dropped, counted in `packets_ignored_untrusted`, and asked for
+once more, within the limits below. Between two frames, such a packet is used at once. This
+catches most of the wrong packets, not all.
 
 Requests leave from the stream's own socket for the camera's control port
 (UDP 3956), and the packets come back on the stream. A firewall that admits

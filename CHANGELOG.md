@@ -16,6 +16,11 @@ release opens with what to read before upgrading.
   refused the keepalive's probes instead of letting them time out,
   `GigeRegisterIo::keepalive_unanswered` stayed at 0, and Viva Studio could go
   on showing the camera as connected ([#289]).
+- **A few packets of a much later frame no longer make the library skip the frames
+  before it.** A Basler acA4024-8gm sometimes sends such packets instead of lost
+  ones, if it sends large frames without a pause and many packets get lost. The
+  frames in between were then thrown away as late. Such packets are now counted in
+  `packets_ignored_untrusted` ([#PR]).
 
 ## Releases
 

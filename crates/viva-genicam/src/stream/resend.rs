@@ -98,6 +98,13 @@ pub(crate) struct ResendRequest {
     pub extended_ids: bool,
 }
 
+impl ResendRequest {
+    /// How many packets it asks for.
+    pub(super) fn packets(&self) -> usize {
+        (self.last - self.first) as usize + 1
+    }
+}
+
 /// Requests that a camera may have to answer at once. A Basler acA4024-8gm stopped
 /// answering, until it was reset, when it had about 130 of them. A BFS-PGE-120S4M takes
 /// about 32 and drops the rest.
@@ -138,6 +145,11 @@ impl Unanswered {
     fn is_full(&self, now: Instant) -> bool {
         let answers = |since| now.saturating_duration_since(since) < NO_ANSWER;
         self.requests.len() >= MAX_UNANSWERED && self.since.is_some_and(answers)
+    }
+
+    /// How many packets the requests on the list ask for.
+    pub(super) fn packets(&self) -> usize {
+        self.requests.iter().map(ResendRequest::packets).sum()
     }
 
     /// `request` goes out at `now`.

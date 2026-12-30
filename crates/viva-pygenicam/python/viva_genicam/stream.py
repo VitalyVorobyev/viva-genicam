@@ -39,8 +39,9 @@ class StreamStats:
     packets_ignored_late: int
     packets_ignored_error_status: int
     packets_ignored_foreign: int
-    #: Sent again right before the end of a frame, so their bytes may be wrong.
-    #: They are asked for once more if the limits allow.
+    #: Sent again right before the end of a frame, so their bytes may be wrong;
+    #: they are asked for once more if the limits allow. Or from the middle of a
+    #: frame that the camera had not begun.
     packets_ignored_untrusted: int
     packets_size_mismatch: int
     resend_requested: int

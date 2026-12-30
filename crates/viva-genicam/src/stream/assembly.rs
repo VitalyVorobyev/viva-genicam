@@ -108,6 +108,11 @@ const STATUS_ERROR: u16 = 0x8000;
 /// held back because the count starts too early where a new packet is lost.
 const DOUBTFUL: u32 = 8;
 
+/// This many packets of a block that has not begun may come even if nothing seems to be
+/// asked for, see [`Assembler::early_at_most`]: a request that seems to be answered may still
+/// be on the camera's list.
+const EARLY_PACKETS: usize = 8;
+
 /// Image bytes one data packet carries at `packet_size` with a `header_len`
 /// GVSP header.
 pub(crate) fn payload_stride(packet_size: u32, header_len: usize) -> usize {
@@ -520,6 +525,14 @@ fn classify(last: Option<u64>, next: u64, extended_ids: bool, leader: bool) -> O
     }
 }
 
+/// How many blocks after block `last` that of a data packet is; 0 if it is not newer.
+fn blocks_after(last: Option<u64>, header: &GvspHeader) -> u64 {
+    match classify(last, header.block_id, header.extended_ids, false) {
+        Order::Next { missed } => missed + 1,
+        _ => 0,
+    }
+}
+
 /// A packet's content, once the formats the engine does not assemble are out.
 enum Content<'a> {
     Leader(GvspLeader),
@@ -578,6 +591,14 @@ pub(crate) struct Assembler {
     sent_again: u32,
     /// The first [`DOUBTFUL`] of them, in the order they arrived.
     held_back: Vec<HeldBack>,
+    /// Packets from the middle of a block that is not even the next one. They wait for the
+    /// packets after them: that block may have lost its start, or the camera has not begun it
+    /// at all. A Basler acA4024-8gm that was asked for a packet of block 116, while it sent
+    /// that block, sent packet 533 of block 135.
+    early: Vec<HeldBack>,
+    /// How many of them can have come instead of packets that were asked for. With one more
+    /// their block has begun.
+    early_at_most: usize,
     spare_bitmaps: Vec<PacketBitmap>,
     largest_estimate: usize,
     warned: Warned,
@@ -605,6 +626,8 @@ impl Assembler {
             unanswered: Unanswered::default(),
             sent_again: 0,
             held_back: Vec::new(),
+            early: Vec::new(),
+            early_at_most: 0,
             spare_bitmaps: Vec::new(),
             largest_estimate: 0,
             warned: Warned::default(),
@@ -650,10 +673,43 @@ impl Assembler {
             return;
         }
         let before = self.progress();
+        if let Some(header) = header {
+            // Their block has begun if this starts it, or a newer one, or if too many have come.
+            let begun = |early: &HeldBack| {
+                early.block_id == header.block_id || blocks_after(Some(early.block_id), &header) > 0
+            };
+            if self.early.len() > self.early_at_most
+                || (header.packet_id <= 1 && self.early.last().is_some_and(begun))
+            {
+                self.take_early(last_packet, out);
+            }
+            if self.is_early(&header) {
+                let other = |last: &HeldBack| last.block_id != header.block_id;
+                if self.early.last().is_some_and(other) {
+                    self.drop_early();
+                }
+                if self.early.is_empty() {
+                    self.early_at_most = self.unanswered.packets().max(EARLY_PACKETS);
+                }
+                self.early.push(HeldBack {
+                    arrived: now,
+                    block_id: header.block_id,
+                    packet_id: header.packet_id,
+                    datagram: datagram.to_vec(),
+                });
+                return;
+            }
+        }
         // This one first: it may be another copy of one that is held back, and a better one.
         self.assemble(datagram, last_packet, now, out);
-        if self.progress() == before {
+        let after = self.progress();
+        if after == before {
             return;
+        }
+        // The camera sends an older block than theirs, or has begun to count again. A trailer
+        // alone does not show that, as it may have been lost and asked for.
+        if after.0 != before.0 || after.1 > before.1 {
+            self.drop_early();
         }
         self.sent_again = 0;
         if self.ended {
@@ -666,6 +722,32 @@ impl Assembler {
         self.paused = false;
         for good in std::mem::take(&mut self.held_back) {
             self.assemble(&good.datagram, last_packet, good.arrived, out);
+        }
+    }
+
+    /// Whether to wait before the packet starts a block: it is from the middle of one that is
+    /// not even the next.
+    fn is_early(&self, header: &GvspHeader) -> bool {
+        let mut blocks = self.in_flight.iter();
+        header.packet_id > 1
+            && blocks_after(self.last_block_id, header) > 1
+            && !blocks.any(|block| block.block_id == header.block_id)
+    }
+
+    fn take_early(&mut self, last_packet: Option<Instant>, out: &mut Vec<AssembledBlock>) {
+        for early in std::mem::take(&mut self.early) {
+            self.assemble(&early.datagram, last_packet, early.arrived, out);
+        }
+    }
+
+    fn drop_early(&mut self) {
+        for early in self.early.drain(..) {
+            debug!(
+                block_id = early.block_id,
+                packet_id = early.packet_id,
+                "dropping a packet of a block that has not begun"
+            );
+            self.stats.record_ignored_packet(IgnoredPacket::Untrusted);
         }
     }
 
@@ -944,6 +1026,7 @@ impl Assembler {
         let Some(newest) = self.in_flight.back().map(|b| (b.block_id, b.first_packet)) else {
             return;
         };
+        let already_there = out.len();
         let starting = self.newest_is_starting(now);
         let states = self.in_flight.iter().filter_map(|b| b.resend.as_ref());
         let mut waiting = states.map(ResendState::waiting).sum();
@@ -1007,10 +1090,18 @@ impl Assembler {
                 );
             }
         }
+        if !self.early.is_empty() {
+            let asked_for = out[already_there..].iter().map(ResendRequest::packets);
+            self.early_at_most += asked_for.sum::<usize>();
+        }
     }
 
     /// Close every block that has been silent for the block timeout.
     pub(crate) fn poll(&mut self, now: Instant, out: &mut Vec<AssembledBlock>) {
+        // Nothing follows them: they may be all that came of their block.
+        if self.last_packet.is_some_and(|at| at + PAUSE <= now) {
+            self.take_early(self.last_packet, out);
+        }
         let timeout = self.config.block_timeout;
         let newest = self.in_flight.len().saturating_sub(1);
         for index in 0..self.in_flight.len() {
@@ -4635,6 +4726,198 @@ mod tests {
     fn ten_packets(block_id: u64) -> Vec<Datagram> {
         let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE) as u32;
         block_datagrams(&spec(block_id, stride, 10), &ten_packets_of_pixels())
+    }
+
+    /// A camera that is asked for packets of a block may send some of a block that it has not
+    /// begun. They start nothing: the blocks up to there would be late, and all packets before
+    /// them would be asked for.
+    #[test]
+    fn packets_of_a_block_that_has_not_begun_do_not_start_it() {
+        let (stray, blocks) = (ten_packets(20), [5, 6, 7].map(ten_packets));
+        for strays in [
+            vec![7],
+            vec![7, 7],
+            vec![7, 5],
+            vec![4, 5, 6, 7, 8],
+            vec![11],
+        ] {
+            let (mut asm, stats) = resend_assembler();
+            let t0 = Instant::now();
+            let mut out = feed(&mut asm, &blocks[0][..6], t0);
+            for id in &strays {
+                out.extend(feed(&mut asm, &stray[*id..=*id], t0 + MS));
+            }
+            assert!(due(&mut asm, t0 + 4 * MS).is_empty(), "{strays:?}");
+            // With one more packet of the older block they are gone, whatever follows.
+            out.extend(feed(&mut asm, &blocks[0][6..7], t0 + 4 * MS));
+            out.extend(poll(&mut asm, t0 + 4 * MS + PAUSE));
+            assert_eq!(asm.in_flight(), 1, "{strays:?}");
+            out.extend(feed(&mut asm, &blocks[0][7..], t0 + 4 * MS + PAUSE));
+            for block in &blocks[1..] {
+                out.extend(feed(&mut asm, block, t0 + 5 * MS + PAUSE));
+            }
+            let ids: Vec<_> = out.iter().map(|b| (b.block_id, b.status)).collect();
+            let complete = [5, 6, 7].map(|id| (id, FrameStatus::Complete));
+            assert_eq!(ids, complete, "{strays:?}");
+            let (snap, all) = (stats.snapshot(), strays.len() as u64);
+            assert_eq!(snap.frames_missed, 0, "{strays:?}");
+            assert_eq!(snap.packets_ignored_untrusted, all, "{strays:?}");
+        }
+    }
+
+    /// A block that lost its start, and the one before it, begins when a newer one does, or
+    /// with a pause. One that lost only its leader, and the next block, begin at once.
+    #[test]
+    fn a_block_whose_start_is_lost_begins_with_what_came_of_it() {
+        let blocks = [5, 7, 8].map(ten_packets);
+        let t0 = Instant::now();
+        let waiting = || {
+            let (mut asm, stats) = resend_assembler();
+            assert_eq!(feed(&mut asm, &blocks[0], t0).len(), 1);
+            assert!(feed(&mut asm, &blocks[1][4..], t0).is_empty());
+            assert_eq!(asm.in_flight(), 0);
+            (asm, stats)
+        };
+        let (mut asm, stats) = waiting();
+        feed(&mut asm, &blocks[2][..1], t0);
+        let ids: Vec<_> = asm.in_flight.iter().map(|b| b.block_id).collect();
+        assert_eq!(ids, [7, 8]);
+        // What was lost of it.
+        let out = feed(&mut asm, &blocks[1][..4], t0 + MS);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].block_id, out[0].status), (7, FrameStatus::Complete));
+        let snap = stats.snapshot();
+        assert_eq!((snap.frames_missed, snap.packets_ignored_untrusted), (1, 0));
+
+        // Also while something else keeps the socket busy, so without `settle`.
+        let (mut asm, _) = waiting();
+        asm.poll(t0 + PAUSE - MS, &mut Vec::new());
+        assert_eq!(asm.in_flight(), 0);
+        asm.poll(t0 + PAUSE, &mut Vec::new());
+        assert_eq!(asm.in_flight(), 1);
+
+        for (before, block, id) in [(0, 1, 1), (1, 2, 4)] {
+            let (mut asm, _) = resend_assembler();
+            feed(&mut asm, &blocks[before], t0);
+            feed(&mut asm, &blocks[block][id..=id], t0);
+            assert_eq!(asm.in_flight(), 1, "packet {id}");
+        }
+    }
+
+    /// A camera that begins to count again leaves no early packets behind. A block of the old
+    /// count that is still open gets its packets.
+    #[test]
+    fn a_restart_ends_the_wait_of_early_packets() {
+        let [old, open, stray] = [5, 7, 20].map(ten_packets);
+        let new = [1, 2, 3].map(ten_packets);
+        let (mut asm, stats) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &old, t0);
+        feed(&mut asm, &open[..9], t0);
+        feed(&mut asm, &stray[4..6], t0);
+        let mut out = feed(&mut asm, &new[0][..1], t0 + MS);
+        assert_eq!(stats.snapshot().packets_ignored_untrusted, 2);
+        out.extend(feed(&mut asm, &open[9..], t0 + 2 * MS));
+        assert_eq!(
+            out.len(),
+            1,
+            "a block that is open takes its packets at once"
+        );
+        out.extend(poll(&mut asm, t0 + 2 * MS + PAUSE));
+        out.extend(feed(&mut asm, &new[0][1..], t0 + 3 * MS + PAUSE));
+        out.extend(feed(&mut asm, &new[1..].concat(), t0 + 3 * MS + PAUSE));
+        let ids: Vec<_> = out.iter().map(|b| (b.block_id, b.status)).collect();
+        assert_eq!(ids, [7, 1, 2, 3].map(|id| (id, FrameStatus::Complete)));
+    }
+
+    /// The trailer of the block before may come after them, if it was lost and asked for.
+    #[test]
+    fn a_trailer_that_was_asked_for_does_not_drop_early_packets() {
+        let blocks = [5, 7].map(ten_packets);
+        let (mut asm, stats) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &blocks[0][..=10], t0);
+        feed(&mut asm, &blocks[1][2..5], t0);
+        let asked = due(&mut asm, t0 + 2 * MS);
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].block_id, asked[0].first), (5, 11));
+        let mut out = feed(&mut asm, &blocks[0][11..], t0 + 3 * MS);
+        out.extend(feed(&mut asm, &blocks[1][5..], t0 + 3 * MS));
+        out.extend(feed(&mut asm, &blocks[1][..2], t0 + 4 * MS));
+        let ids: Vec<_> = out.iter().map(|b| (b.block_id, b.status)).collect();
+        assert_eq!(ids, [5, 7].map(|id| (id, FrameStatus::Complete)));
+        assert_eq!(stats.snapshot().packets_ignored_untrusted, 0);
+    }
+
+    /// With the packets that waited, that block has made progress, also if its leader comes
+    /// only then: there is no pause any more, in which what is sent again passes for good.
+    #[test]
+    fn a_block_that_began_with_early_packets_is_being_sent() {
+        let blocks = [5, 7].map(ten_packets);
+        let (mut asm, stats) = resend_assembler();
+        let t0 = Instant::now();
+        feed(&mut asm, &blocks[0], t0);
+        poll(&mut asm, t0 + PAUSE);
+        feed(&mut asm, &blocks[1][3..=10], t0 + PAUSE);
+        feed(&mut asm, &blocks[1][..2], t0 + PAUSE);
+        feed(&mut asm, &[spoiled(&blocks[1], 2)], t0 + PAUSE + MS);
+        assert!(!has(&asm, 2));
+        assert!(feed(&mut asm, &blocks[1][11..], t0 + PAUSE + MS).is_empty());
+        assert_eq!(stats.snapshot().packets_ignored_untrusted, 1);
+    }
+
+    /// So does one of which more packets come than were asked for, also while they wait. If
+    /// nothing was asked for, a few may still come by mistake.
+    #[test]
+    fn a_block_begins_when_more_of_it_came_than_was_asked_for() {
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE) as u32;
+        let img = image(1000 * stride as usize, 3);
+        let [one, three, four, nine] =
+            [1, 3, 4, 9].map(|id| block_datagrams(&spec(id, stride, 1000), &img));
+        let t0 = Instant::now();
+        // Packets 101 to 120 are lost, and asked for after 2 ms.
+        let lost = [&one[..=100], &one[121..=130]].concat();
+        for (asked_first, waiting, at_most) in [(true, 0, 20), (false, 5, 28), (false, 0, 8)] {
+            let case = format!("{asked_first} {waiting} {at_most}");
+            let (mut asm, _) = resend_assembler();
+            feed(&mut asm, if at_most == 8 { &one[..1] } else { &lost }, t0);
+            if asked_first {
+                assert_eq!(due(&mut asm, t0 + 2 * MS).len(), 1, "{case}");
+            }
+            feed(&mut asm, &three[500..500 + waiting], t0 + 2 * MS);
+            if waiting > 0 {
+                // It adds to requests that are there already, which do not count.
+                let mut requests = vec![ResendRequest {
+                    block_id: 1,
+                    first: 1,
+                    last: 90,
+                    extended_ids: false,
+                }];
+                asm.resend_due(t0 + 2 * MS, || true, &mut requests);
+                assert_eq!(requests.len(), 2, "{case}");
+            }
+            // One more than that shows it to the next packet.
+            let next = 501 + at_most;
+            feed(&mut asm, &three[500 + waiting..next], t0 + 2 * MS);
+            assert_eq!(asm.in_flight(), 1, "{case}");
+            feed(&mut asm, &three[next..=next], t0 + 2 * MS);
+            let ids: Vec<_> = asm.in_flight.iter().map(|b| b.block_id).collect();
+            assert_eq!(ids, [1, 3], "{case}");
+            assert!(asm.in_flight[1].bitmap.contains(500 - 1), "{case}");
+        }
+        // With another block the count begins again, and it says nothing about the block of
+        // the packet after them.
+        for (before, last, begun) in [(8, &four, 4), (9, &nine, 3)] {
+            let (mut asm, _) = resend_assembler();
+            feed(&mut asm, &one[..1], t0);
+            feed(&mut asm, &three[500..500 + before], t0);
+            let more = if begun == 4 { 9 } else { 1 };
+            feed(&mut asm, &last[700..700 + more], t0);
+            assert_eq!(asm.in_flight(), if begun == 4 { 1 } else { 2 });
+            feed(&mut asm, &last[700 + more..=700 + more], t0);
+            let ids: Vec<_> = asm.in_flight.iter().map(|b| b.block_id).collect();
+            assert_eq!(ids, [1, begun]);
+        }
     }
 
     /// Whether data packet `id` of the oldest block in flight has been placed.

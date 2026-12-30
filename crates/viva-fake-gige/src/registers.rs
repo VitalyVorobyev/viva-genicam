@@ -1489,6 +1489,7 @@ pub struct RegisterMap {
     /// then streams nothing, because the link tops out at a 9216-byte frame.
     /// A register read cannot find that; only a test packet can.
     max_on_wire: Option<u32>,
+    stream_stopped: bool,
     /// Size requested by the most recent write with the fire-test-packet bit,
     /// for the GVCP server to act on once it has released the register lock.
     pending_test_packet: Option<u32>,
@@ -1790,6 +1791,7 @@ impl RegisterMap {
             enforce_heartbeat: false,
             max_packet_size: None,
             max_on_wire: None,
+            stream_stopped: false,
             pending_test_packet: None,
             user_sets: HashMap::new(),
             pending_frame_triggers: 0,
@@ -1828,6 +1830,16 @@ impl RegisterMap {
     /// See [`RegisterMap::max_on_wire`].
     pub fn set_max_on_wire(&mut self, max: u32) {
         self.max_on_wire = Some(max);
+    }
+
+    /// Stop stream channel 0: nothing is sent on it until it is closed.
+    pub fn stop_stream(&mut self) {
+        self.stream_stopped = true;
+    }
+
+    /// Whether stream channel 0 has stopped, and was not closed since.
+    pub fn stream_stopped(&self) -> bool {
+        self.stream_stopped
     }
 
     /// The path ceiling, if one was configured.
@@ -2231,6 +2243,9 @@ impl RegisterMap {
                 REG_BINNING_VERTICAL,
                 [REG_SENSOR_HEIGHT, REG_HEIGHT_MAX, REG_HEIGHT, REG_OFFSET_Y],
             );
+        }
+        if addr == STREAM_CHANNEL_BASE + STREAM_DESTINATION_PORT && self.stream_dest_port() == 0 {
+            self.stream_stopped = false;
         }
         if addr == REG_TIMESTAMP_LATCH {
             let ts = self.device_timestamp();

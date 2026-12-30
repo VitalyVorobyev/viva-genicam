@@ -55,8 +55,12 @@ release opens with what to read before upgrading.
 - **A lost leader is asked for only while the camera should still have its
   frame**: early in the frame, or after it if the camera makes pauses between
   its frames. A FLIR Blackfly S stops sending when it is asked for the leader of a
-  frame that it no longer has. A new acquisition or stream does not bring it back,
-  only closing the stream channel or the connection does ([#278]).
+  frame that it no longer has ([#278]).
+- **A camera that has stopped sending in this way sends again in the next
+  stream.** Opening one now closes the camera's stream channel first, unless it is
+  multicast. Its first frame then has the number 1, also on cameras that counted on.
+  A camera that is already taking pictures needs another `AcquisitionStart`, which
+  the cameras tried needed before, too ([#283]).
 - **Packets lost at the end of a frame are asked for again**, the trailer
   included. Nothing after them in the frame showed that they were missing, so
   it ended as `TrailerMissing` without a request ([#272]).
@@ -74,6 +78,7 @@ release opens with what to read before upgrading.
 [#276]: https://github.com/VitalyVorobyev/viva-genicam/pull/276
 [#278]: https://github.com/VitalyVorobyev/viva-genicam/issues/278
 [#282]: https://github.com/VitalyVorobyev/viva-genicam/pull/282
+[#283]: https://github.com/VitalyVorobyev/viva-genicam/pull/283
 
 ## Releases
 

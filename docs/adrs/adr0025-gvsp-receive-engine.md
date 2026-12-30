@@ -547,3 +547,25 @@ none of 2. Complete were 64 of 460 frames with it and 54 of 666 without in the f
 and none in the second. With the default limits we saw no difference: of the frames of
 640x480 from two BFS-PGE-31S4M, with 10% dropped, 10,337 of 10,581 were complete without
 the rule and 10,344 of 10,584 with it.
+
+**2026-12-29 amendment (SR-40, #278):** opening a stream closes the camera's stream channel
+first: `GevSCPHostPort` gets 0, then `GevSCDA` and the new port. Until now nothing ever
+wrote that 0. So a Blackfly S that had stopped sending, as described above, stayed silent
+in the next stream too. On two BFS-PGE-31S4M and a BFS-PGE-120S4M we asked for a leader
+that was gone, 24 times with each version. The next stream brought frames 24 times with
+this rule, and never without it.
+
+It is done when a stream opens, not when one ends: in Rust, a `FrameStream` does not hold
+the camera, so it cannot write a register then. A camera that refuses the 0 gets the new
+destination all the same.
+
+A multicast group is left alone, as other hosts may be receiving from it. When the channel
+is closed while they take pictures, these cameras and a Basler acA4024-8gm send nothing
+until the next `AcquisitionStart`. Without the 0, a new stream to the same group goes on at
+once, and a second receiver misses nothing. To a single host the 0 makes no difference
+there: without it, too, a new stream got at most one frame until the next
+`AcquisitionStart`.
+
+Opening a stream takes one register write longer: about 1.5 ms on the Blackfly S, 3.6 ms on
+the Basler. All four cameras now start each unicast stream with block 1. Before, they went
+on counting from the last one.

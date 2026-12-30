@@ -99,6 +99,7 @@ pub struct FakeCameraBuilder {
     sender: gvsp_sender::SenderOptions,
     packet_resend: bool,
     resend_retention: usize,
+    stream_stopped: bool,
     tick_frequency: Option<u64>,
     pending_ack: bool,
     names_primary_application: bool,
@@ -140,6 +141,7 @@ impl Default for FakeCameraBuilder {
             sender: gvsp_sender::SenderOptions::default(),
             packet_resend: true,
             resend_retention: resend::DEFAULT_RETENTION,
+            stream_stopped: false,
             tick_frequency: None,
             pending_ack: true,
             names_primary_application: true,
@@ -325,6 +327,15 @@ impl FakeCameraBuilder {
         self
     }
 
+    /// Start with the stream channel stopped (default: off): nothing is sent, whatever
+    /// starts an acquisition, until `GevSCPHostPort` is set to 0. A FLIR Blackfly S does
+    /// this once it was asked for the leader of a block that it no longer has
+    /// ([#278](https://github.com/VitalyVorobyev/viva-genicam/issues/278)).
+    pub fn stream_stopped(mut self, stopped: bool) -> Self {
+        self.stream_stopped = stopped;
+        self
+    }
+
     /// Report `hz` as the timestamp tick frequency (bootstrap `0x093C` and
     /// `0x0940`; default 1 GHz), the unit `GevSCPD` counts in. `0` is what a
     /// device without a timestamp clock reports.
@@ -476,6 +487,9 @@ impl FakeCameraBuilder {
         }
         if let Some(max) = self.max_on_wire {
             register_map.set_max_on_wire(max);
+        }
+        if self.stream_stopped {
+            register_map.stop_stream();
         }
         register_map.enforce_heartbeat(self.enforce_heartbeat);
         register_map.set_mac(self.identity.mac);

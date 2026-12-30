@@ -404,8 +404,9 @@ carries chunks, or from a last data packet that is shorter than the others.
 
 A lost leader is only asked for early in its frame, or after it if the camera makes
 pauses of 5 ms or more between its frames. A FLIR Blackfly S stops sending when it is
-asked for the leader of a frame that it no longer has. So where frames follow each other
-closely, a frame whose leader is lost may stay incomplete.
+asked for the leader of a frame that it no longer has, until a new unicast stream is
+opened. So where frames follow each other closely, a frame whose leader is lost may
+stay incomplete.
 
 Requests leave from the stream's own socket for the camera's control port
 (UDP 3956), and the packets come back on the stream. A firewall that admits

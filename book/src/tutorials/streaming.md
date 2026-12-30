@@ -432,10 +432,11 @@ the defaults and 160 with the values in the table. Of 640 frames of 640x480 it
 was 615 and 640. A frame then arrives later, by up to the time of all its
 requests.
 
-But a camera can also get too many requests. With the same values, 40% of all
-packets lost and large frames, a Basler acA4024-8gm stopped answering them until
-it was reset. So raise the limits no further than you need, and try them with
-your camera.
+Whatever the limits, a stream sends the camera at most 24 requests at a time, and
+the next one when an answer has come, or after 50 ms without any. Not every camera
+takes many more: a Basler acA4024-8gm stopped answering them, until it was reset,
+when about 130 waited. Only three camera models have been tried, so raise the limits
+no further than you need, and try them with your camera.
 
 A multicast stream never asks, nor does one built with
 `FrameStream::from_socket` on a camera another application controls; only

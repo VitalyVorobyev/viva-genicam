@@ -2852,7 +2852,12 @@ mod tests {
                 .set_stream_destination(1, ip, 4321)
                 .await
                 .expect("set the destination");
-            assert_eq!(server.await.expect("join"), expected, "{ip}");
+            // Without a write that it waits for, the device would wait forever.
+            let written = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("a write is missing")
+                .expect("join");
+            assert_eq!(written, expected, "{ip}");
         }
     }
 

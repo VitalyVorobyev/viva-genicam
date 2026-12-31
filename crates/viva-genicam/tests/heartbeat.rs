@@ -153,3 +153,30 @@ async fn an_unanswered_keepalive_is_counted_until_the_camera_answers() {
         "an answer clears the count"
     );
 }
+
+/// A camera whose port is closed is refused by the host's network stack
+/// (`ECONNREFUSED`) instead of timing out. That is no answer from the camera
+/// either, so it counts, and keeps counting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_keepalive_counts_as_unanswered() {
+    let mut cam = start_camera().await;
+    let info = discover_fake().await;
+    let camera = connect_gige(&info).await.expect("connect failed");
+    let transport = camera.transport();
+
+    tokio::time::sleep(IDLE / 2).await;
+    assert_eq!(transport.keepalive_unanswered(), 0, "the fake answers");
+
+    cam.power_off().await;
+    let counted = tokio::time::timeout(Duration::from_secs(10), async {
+        while transport.keepalive_unanswered() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        counted.is_ok(),
+        "{} unanswered keepalives counted in 10 s; expected 2",
+        transport.keepalive_unanswered()
+    );
+}

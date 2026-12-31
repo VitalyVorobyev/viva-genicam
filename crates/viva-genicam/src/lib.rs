@@ -1301,7 +1301,8 @@ impl GigeRegisterIo {
     ///
     /// A camera that stopped answering (cable pulled, power lost) shows here
     /// once one probe has run out of retries, without the caller sending
-    /// anything of its own. A probe of the caller's own would wait for the
+    /// anything of its own. A probe that ends in a socket error, such as a
+    /// refused connection, counts like one that timed out. A probe of the caller's own would wait for the
     /// device lock behind the keepalive's retries, then retry as long again.
     /// A refusal (`ACCESS_DENIED`) is an answer and does not count; a lost
     /// privilege is [`control_state`](Self::control_state)'s to report. The
@@ -1828,8 +1829,11 @@ fn spawn_keepalive(
                     });
                     // Counted while the device is still locked: see
                     // `GigeRegisterIo::keepalive_unanswered`.
+                    // A socket error left after every retry is no answer
+                    // either: a closed port is refused by the host's own
+                    // network stack, not by the camera.
                     match &result {
-                        Some(Err(gige::GigeError::Timeout)) => {
+                        Some(Err(gige::GigeError::Timeout | gige::GigeError::Io(_))) => {
                             unanswered.fetch_add(1, Ordering::AcqRel);
                         }
                         Some(_) => unanswered.store(0, Ordering::Release),

@@ -10,6 +10,13 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A GigE camera whose port is closed is noticed as gone.** When the host
+  refused the keepalive's probes instead of letting them time out,
+  `GigeRegisterIo::keepalive_unanswered` stayed at 0, and Viva Studio could go
+  on showing the camera as connected ([#289]).
+
 ## Releases
 
 | Series | Releases | File |
@@ -30,3 +37,4 @@ release opens with what to read before upgrading.
 | 0.1 | 0.1.0 (2026-04-10) | [changelog/0.1.md](changelog/0.1.md) |
 
 [Unreleased]: https://github.com/VitalyVorobyev/viva-genicam/compare/v0.14.1...HEAD
+[#289]: https://github.com/VitalyVorobyev/viva-genicam/pull/289

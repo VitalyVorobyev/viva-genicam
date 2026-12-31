@@ -63,7 +63,7 @@ impl TestCamera {
     /// The running fake, for tests that inspect what reached it on the wire.
     #[allow(dead_code)]
     pub(crate) fn fake(&self) -> &FakeCamera {
-        // `stop` consumes self, so a borrowed fixture always has its camera.
+        // Only `power_off` leaves a fixture without its camera.
         self.camera.as_ref().expect("fake camera is running")
     }
 
@@ -74,6 +74,15 @@ impl TestCamera {
             camera.stop().await;
         }
         // `_guard` remains held until all background tasks have exited.
+    }
+
+    /// Stop the fake and close its port while this fixture keeps the port
+    /// reserved, so no other test's fake answers the session under test.
+    #[allow(dead_code)]
+    pub(crate) async fn power_off(&mut self) {
+        if let Some(camera) = self.camera.take() {
+            camera.stop().await;
+        }
     }
 }
 

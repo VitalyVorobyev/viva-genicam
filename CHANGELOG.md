@@ -10,6 +10,13 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Added
+
+- **A stream can be told what image the camera sends.** With
+  `FrameStream::set_image` in Rust or `image=` in Python, a frame that lost its
+  leader is complete if everything else came. It has no timestamps then, and a
+  lost leader is not asked for. A stream that isn't told works as before ([#PR]).
+
 ### Fixed
 
 - **A GigE camera whose port is closed is noticed as gone.** When the host

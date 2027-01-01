@@ -143,6 +143,7 @@ cam.stream(
     destination_port=34567,    # a fixed UDP port, for a firewall; default: the OS picks one
     packet_delay_ns=2000,      # GevSCPD, converted to the camera's ticks; default: left alone
     resend=False,              # never ask for lost packets; default: ask if the camera can
+    image=(640, 480, "Mono16"), # what every frame holds: one without its leader is then complete
 )
 ```
 

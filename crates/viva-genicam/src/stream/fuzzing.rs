@@ -3,16 +3,37 @@
 
 use std::time::{Duration, Instant};
 
-use super::assembly::{Assembler, AssemblyConfig, ESTIMATE_CAP};
+use super::assembly::{Assembler, AssemblyConfig, ESTIMATE_CAP, LeaderInfo};
 use super::receiver::TICK;
 use super::stats::StreamStatsAccumulator;
 
 /// Feed `datagrams` to a fresh assembler that asks for lost packets, one millisecond
 /// apart, then let every timeout fire. Before an empty one the camera makes a pause.
-/// Panics if an invariant breaks; returns the blocks that left.
+/// Panics if an invariant breaks; returns the blocks that left. Once more where the
+/// assembler is told that every block holds one line of `payload_size` pixels.
 pub fn fuzz_assemble(packet_size: u32, payload_size: Option<usize>, datagrams: &[&[u8]]) -> usize {
+    let told = payload_size.map(|size| LeaderInfo {
+        timestamp: None,
+        pixel_format: viva_pfnc::PixelFormat::Mono8.code(),
+        width: size as u32,
+        height: 1,
+        padding_x: 0,
+    });
+    let images = [None, told];
+    let runs = images.iter().take(1 + usize::from(told.is_some()));
+    runs.map(|image| assemble(packet_size, payload_size, *image, datagrams))
+        .sum()
+}
+
+fn assemble(
+    packet_size: u32,
+    payload_size: Option<usize>,
+    image: Option<LeaderInfo>,
+    datagrams: &[&[u8]],
+) -> usize {
     let mut config = AssemblyConfig::new(packet_size);
     config.payload_size = payload_size;
+    config.image = image;
     config.resend.enabled = true;
     let limit = ESTIMATE_CAP.max(payload_size.unwrap_or(0));
     let stats = StreamStatsAccumulator::new();

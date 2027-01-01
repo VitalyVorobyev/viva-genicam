@@ -19,7 +19,9 @@ pub enum FrameStatus {
     /// On GigE Vision that is every data packet the trailer counts, and for a
     /// plain image also those its pixels need beyond that count, unless a
     /// short packet ended the data. The payload can still be smaller than
-    /// `width` × `height` pixels: see [`Frame::delivered_height`].
+    /// `width` × `height` pixels: see [`Frame::delivered_height`]. The leader
+    /// may be missing in a stream that was told its image
+    /// (`FrameStream::set_image`): then [`Frame::ts_dev`] is `None`.
     Complete,
     /// The trailer arrived; `missing_packets` packets (the leader among them,
     /// if it was lost, and those a plain image needs beyond the trailer's

@@ -277,6 +277,7 @@ class Camera:
         resend_budget: Optional[float] = None,
         resend_max_requests: Optional[int] = None,
         resend_retry_ms: Optional[float] = None,
+        image: Optional[tuple[int, int, str]] = None,
     ) -> FrameStream: ...
 
 @final

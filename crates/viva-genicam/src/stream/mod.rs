@@ -217,7 +217,7 @@ fn classify_completed_block(block: AssembledBlock) -> (GenericStreamBlock, Optio
             leader.width,
             leader.height,
             PixelFormat::from_code(leader.pixel_format),
-            Some(leader.timestamp),
+            leader.timestamp,
             leader.padding_x,
         ),
         None => (0, 0, PixelFormat::Unknown(0), None, 0),
@@ -1678,6 +1678,19 @@ impl FrameStream {
             .set_payload_size(payload_size.filter(|&s| s > 0));
     }
 
+    /// The image that every frame of this stream holds, as the camera is set up, without
+    /// chunk data or padding (default: not known).
+    ///
+    /// A frame that lost its leader is then complete if everything else came, and a lost
+    /// leader is not asked for. Such a frame has no [`Frame::ts_dev`], which only the leader
+    /// says, and no [`Frame::ts_host`]. Once a leader says something else, every frame needs
+    /// its leader again, and the log has a warning.
+    ///
+    /// Set it before acquisition starts; only the first call has an effect.
+    pub fn set_image(&mut self, width: u32, height: u32, pixel_format: PixelFormat) {
+        self.shared.set_image(width, height, pixel_format.code());
+    }
+
     /// Also deliver frames that did not complete, with their
     /// [`FrameStatus`] saying how (default: off).
     ///
@@ -1961,7 +1974,7 @@ mod tests {
             status: FrameStatus::Complete,
             leader: Some(LeaderInfo {
                 padding_x: 0,
-                timestamp,
+                timestamp: Some(timestamp),
                 pixel_format,
                 width,
                 height,

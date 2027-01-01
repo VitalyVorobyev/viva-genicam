@@ -640,3 +640,40 @@ blocks were right with it: 96.7% instead of 95.3% in the 5,400 whose pixels we c
 Where the two cameras sent more than their link carries, fewer were: 11.1% instead of
 12.4%. A camera that does not mark what it sends again, such as a Basler acA4024-8gm, is
 not affected.
+
+**2027-01-01 amendment (#278):** a stream can be told which image the camera sends
+(`FrameStream::set_image`, `image=` in Python). A block is then complete without its
+leader. Since the amendment of 2026-12-28, a lost leader is asked for only while the camera
+should still have its block, and otherwise the block stays incomplete although all of its
+pixels are there. An application that has just set up the camera knows what the leader
+says: width, height and pixel format. Only the time is missing, so such a frame has no
+`ts_dev` and no `ts_host`.
+
+- The application says it, the engine does not take it from the registers or from the
+  blocks before. So a frame without a timestamp only comes to somebody who asked for it.
+- The leader is never asked for then. So a Blackfly S can't be stopped by such a request.
+  But the time of a frame is lost with it, also where it could have been asked for.
+- Without its leader, a block counts as that image only if its trailer says it is an
+  image without chunks, if the trailer's Size Y is the height (or 0, where a camera does
+  not say it), and if just the bytes of that image came. So a wrong size does not pass.
+  Two mistakes do, until the next leader comes: another format with as many bits, and,
+  where the trailer does not say the height, width and height that are exchanged. Where a
+  line of packed pixels ends inside a byte, the sizes by all three ways to round up are
+  accepted (by line, by image, by group of pixels).
+- So this is for blocks of one size. A camera that cuts images short, such as a line-scan
+  camera, had better not be told: its short blocks stay incomplete without their leaders,
+  and these are not asked for.
+- Every leader that comes is compared, also one that is late. If one says something else,
+  what the application said counts for no block any more, those in flight included, and the
+  log says so. A leader whose status reports an error is not used, as before, and counts as
+  lost.
+
+Measured on two BFS-PGE-31S4M with 10% of all packets dropped, repeated ones too. At
+400x300 `Mono8` and 14.5 MB/s, without a pause, a block takes 8 ms and its leader is
+never asked for: 18,026 of 21,571 blocks were complete with the image told and 16,215 of
+21,570 without. At 640x480 and 25 blocks per second, with a budget of 1 and 40 requests
+10 ms apart, 2,242 of 2,242 were complete and 2,219 of 2,238, and the other 19 lacked
+only their leader. Where a block takes longer (400x300 `Mono16`, 17 ms), its leader can
+be asked for once, and there was little difference: 8,692 of 10,688 and 8,559 of 10,686.
+With every leader dropped, 720 of 720 blocks of four cameras were complete (these two, a
+BFS-PGE-120S4M and a Basler acA4024-8gm).

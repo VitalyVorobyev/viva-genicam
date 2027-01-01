@@ -17,6 +17,10 @@
 //!   ([`BlockInFlight::last_data_packet`]). A data packet that carries no data
 //!   is not an arrival, and a block lacks it unless its size shows that the data
 //!   ended before it ([`BlockInFlight::last_needed`]).
+//! - **Without a leader.** Where the application has said which image every block holds
+//!   ([`AssemblyConfig::image`]), a block that holds just that is complete without its
+//!   leader, which is not asked for. Once a leader says something else, every block needs
+//!   its own again.
 //! - **Inactivity timeout.** A block closes incomplete when nothing has arrived
 //!   for it for the block timeout (default [`DEFAULT_BLOCK_TIMEOUT`]), counted
 //!   from its **last** packet — a slow transfer with small gaps completes. A
@@ -118,14 +122,35 @@ pub(crate) fn payload_stride(packet_size: u32, header_len: usize) -> usize {
 /// `ceil(size_x × bits / 8) + padding_x` bytes, plus `padding_y`. Bits 23–16
 /// of the PFNC code are the pixel depth, which is what makes packed formats
 /// (12 bits a pixel) come out right.
-fn geometry_size(image: &viva_gige::ImageLeader) -> usize {
-    let bits = ((image.pixel_format >> 16) & 0xFF) as u64;
-    let bits = if bits == 0 { 8 } else { bits };
-    let line = (image.width as u64 * bits).div_ceil(8) + u64::from(image.padding_x);
+fn geometry_size(image: &LeaderInfo, padding_y: u16) -> usize {
+    let line = (u64::from(image.width) * pixel_bits(image)).div_ceil(8);
+    let line = line + u64::from(image.padding_x);
     let total = line
         .saturating_mul(u64::from(image.height))
-        .saturating_add(u64::from(image.padding_y));
+        .saturating_add(u64::from(padding_y));
     usize::try_from(total).unwrap_or(usize::MAX)
+}
+
+fn pixel_bits(image: &LeaderInfo) -> u64 {
+    match (image.pixel_format >> 16) & 0xFF {
+        0 => 8,
+        bits => u64::from(bits),
+    }
+}
+
+/// The bytes that an image can take, without padding. They differ where a line of packed
+/// pixels ends inside a byte: some cameras round every line up, others only the whole
+/// image, to a byte or to a group of pixels (see [`image_packets`]).
+fn image_sizes(image: &LeaderInfo) -> [usize; 3] {
+    let by_lines = geometry_size(image, 0);
+    let pixels = u64::from(image.width) * u64::from(image.height);
+    let whole = pixels.saturating_mul(pixel_bits(image)).div_ceil(8);
+    let whole = usize::try_from(whole).unwrap_or(usize::MAX);
+    let format = PixelFormat::from_code(image.pixel_format);
+    let groups = format
+        .image_bytes(image.width, image.height)
+        .unwrap_or(whole);
+    [by_lines, whole, groups]
 }
 
 /// Data packets of `stride` bytes that an image of `lines` lines needs, by its
@@ -185,6 +210,8 @@ pub(crate) struct AssemblyConfig {
     pub packet_size: u32,
     /// `PayloadSize`, when known: the exact buffer size.
     pub payload_size: Option<usize>,
+    /// The image that every block holds, without chunks, if the application has said it.
+    pub image: Option<LeaderInfo>,
     /// Inactivity after which an unfinished block closes.
     pub block_timeout: Duration,
     /// Whether the application set that. If not, a block waits longer where
@@ -200,6 +227,7 @@ impl AssemblyConfig {
         Self {
             packet_size,
             payload_size: None,
+            image: None,
             block_timeout: DEFAULT_BLOCK_TIMEOUT,
             block_timeout_set: false,
             resend: ResendConfig::default(),
@@ -210,7 +238,8 @@ impl AssemblyConfig {
 /// The leader fields a frame keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LeaderInfo {
-    pub timestamp: u64,
+    /// `None` in [`AssemblyConfig::image`].
+    pub timestamp: Option<u64>,
     pub pixel_format: u32,
     pub width: u32,
     pub height: u32,
@@ -218,12 +247,25 @@ pub(crate) struct LeaderInfo {
     pub padding_x: u16,
 }
 
+impl LeaderInfo {
+    /// Whether a leader says this, and that nothing comes after the image.
+    fn is_said_by(&self, leader: &GvspLeader) -> bool {
+        !has_extended_chunks(leader.payload_type)
+            && leader.image.as_ref().is_some_and(|image| {
+                let geometry = (image.width, image.height, image.pixel_format);
+                geometry == (self.width, self.height, self.pixel_format)
+                    && (image.padding_x, image.padding_y) == (self.padding_x, 0)
+            })
+    }
+}
+
 /// A block the assembler is finished with.
 #[derive(Debug)]
 pub(crate) struct AssembledBlock {
     pub block_id: u64,
     pub status: FrameStatus,
-    /// `None` when the leader was lost.
+    /// `None` when the leader was lost and the block is not known to hold
+    /// [`AssemblyConfig::image`].
     pub leader: Option<LeaderInfo>,
     /// From the leader, else the trailer, else 0.
     pub payload_type: u16,
@@ -275,6 +317,8 @@ struct BlockInFlight {
     last_packet: Instant,
     leader: Option<LeaderInfo>,
     leader_payload_type: Option<u16>,
+    /// What the leader should say, by [`AssemblyConfig::image`].
+    told: Option<LeaderInfo>,
     /// Set when the leader names a payload type that is not assembled.
     unsupported: bool,
     trailer: Option<TrailerInfo>,
@@ -296,8 +340,8 @@ struct BlockInFlight {
     /// The size the buffer was given before any packet arrived: `PayloadSize`
     /// or the leader's geometry, whichever is larger; 0 when neither is known.
     planned: usize,
-    /// How many bytes the block carries, by its leader's geometry for a plain
-    /// image, else by `PayloadSize`; 0 when neither is known.
+    /// How many bytes the block carries, by the geometry of a plain image that its leader
+    /// or [`Self::told`] gives, else by `PayloadSize`; 0 when none is known.
     announced: usize,
     /// The camera has restarted its acquisition since, so this block may never
     /// have been sent whole.
@@ -348,6 +392,24 @@ impl BlockInFlight {
         Some(last - u32::from(ends_empty))
     }
 
+    /// The image the block holds: by its leader, or if that is lost by
+    /// [`AssemblyConfig::image`], where the trailer and the amount of data fit.
+    fn image(&self) -> Option<LeaderInfo> {
+        self.leader.or_else(|| {
+            let (told, trailer) = (self.told?, self.trailer.as_ref()?);
+            let payload_type = trailer.payload_type;
+            let plain = is_image_payload(payload_type) && !has_extended_chunks(payload_type);
+            // As in [`Self::size_image`], 0 is a height that the trailer does not say.
+            let all_lines = [0, told.height].contains(&trailer.size_y);
+            (plain && all_lines && image_sizes(&told).contains(&self.extent)).then_some(told)
+        })
+    }
+
+    /// Whether the block lacks a leader that it cannot do without.
+    fn needs_leader(&self) -> bool {
+        self.leader_payload_type.is_none() && self.told.is_none()
+    }
+
     /// Whether every data packet the block needs is in.
     fn is_whole(&self) -> bool {
         self.last_needed()
@@ -362,10 +424,13 @@ impl BlockInFlight {
     /// leader's, the height is not known. The trailer's count then stands, but
     /// an empty packet is still held against the leader's height.
     fn size_image(&mut self, config: &AssemblyConfig) {
-        let (Some(leader), Some(trailer), Some(payload_type)) =
-            (&self.leader, &self.trailer, self.leader_payload_type)
-        else {
+        let Some(trailer) = &self.trailer else {
             return;
+        };
+        let (leader, payload_type) = match (&self.leader, self.leader_payload_type, &self.told) {
+            (Some(leader), Some(payload_type), _) => (leader, payload_type),
+            (None, None, Some(told)) => (told, trailer.payload_type),
+            _ => return,
         };
         let header_len = if self.extended_ids {
             GVSP_EXTENDED_HEADER_SIZE
@@ -384,6 +449,8 @@ impl BlockInFlight {
         } else {
             leader.height
         };
+        // The application has said that every block has this height.
+        self.height_known |= self.leader.is_none() && trailer.size_y == 0;
         self.image_packets = image_packets(leader, lines, stride, config).unwrap_or(0);
     }
 
@@ -534,6 +601,8 @@ struct Warned {
     out_of_range: bool,
     unsupported: bool,
     short_image: bool,
+    /// A leader said something else than [`AssemblyConfig::image`], which no longer counts.
+    other_image: bool,
 }
 
 /// How a GVSP status that answers a resend request is acted on, or `None`
@@ -814,6 +883,12 @@ impl Assembler {
             return;
         }
 
+        // A leader that comes late says as much about the blocks after it.
+        if let (Content::Leader(leader), Some(told)) = (&content, self.told_image())
+            && !told.is_said_by(leader)
+        {
+            self.forget_told_image(leader);
+        }
         let is_leader = matches!(content, Content::Leader(_));
         let Some(index) = self.admit(&header, is_leader, last_packet, now, out) else {
             self.stats.record_ignored_packet(IgnoredPacket::Late);
@@ -1136,16 +1211,23 @@ impl Assembler {
         }
 
         let stride = payload_stride(self.config.packet_size, header.header_len).max(1);
-        let (buffer, packets) = match self.config.payload_size {
+        let told = self.told_image();
+        let told_size = told.map(|image| geometry_size(&image, 0));
+        let estimate = told_size.map(|size| size.min(ESTIMATE_CAP));
+        let (buffer, packets) = match self.config.payload_size.or(estimate) {
             Some(size) => (self.buffers.acquire(size), size.div_ceil(stride)),
             None => (Vec::new(), 0),
+        };
+        let resend = match told {
+            Some(_) => ResendState::without_leader(),
+            None => ResendState::default(),
         };
         let mut bitmap = self.spare_bitmaps.pop().unwrap_or_default();
         bitmap.reset(packets);
         self.in_flight.push_back(BlockInFlight {
             block_id: header.block_id,
             extended_ids: header.extended_ids,
-            resend: self.config.resend.enabled.then(ResendState::default),
+            resend: self.config.resend.enabled.then_some(resend),
             first_packet: now,
             streamed: (header.packet_id, now),
             resumed: (header.packet_id, now),
@@ -1153,6 +1235,7 @@ impl Assembler {
             last_packet: now,
             leader: None,
             leader_payload_type: None,
+            told,
             unsupported: false,
             trailer: None,
             image_packets: 0,
@@ -1160,7 +1243,7 @@ impl Assembler {
             height_known: false,
             empty: None,
             planned: buffer.len(),
-            announced: self.config.payload_size.unwrap_or(0),
+            announced: told_size.or(self.config.payload_size).unwrap_or(0),
             before_restart: false,
             buffer,
             extent: 0,
@@ -1186,7 +1269,7 @@ impl Assembler {
             // it is `PayloadSize` when the stream knows it, and otherwise
             // grows with the packets, as any block's does past an estimate.
             block.leader = Some(LeaderInfo {
-                timestamp: leader.timestamp,
+                timestamp: Some(leader.timestamp),
                 pixel_format: 0,
                 width: 0,
                 height: 0,
@@ -1209,16 +1292,17 @@ impl Assembler {
             ));
             return;
         };
-        block.leader = Some(LeaderInfo {
-            timestamp: leader.timestamp,
+        let info = LeaderInfo {
+            timestamp: Some(leader.timestamp),
             pixel_format: image.pixel_format,
             width: image.width,
             height: image.height,
             padding_x: image.padding_x,
-        });
+        };
+        block.leader = Some(info);
         // `PayloadSize` normally covers the geometry; a stale one read before
         // a ROI or format change does not, and the leader wins.
-        let size = geometry_size(&image);
+        let size = geometry_size(&info, image.padding_y);
         // Chunks come on top of the geometry, and only `PayloadSize` counts them.
         if !has_extended_chunks(leader.payload_type) {
             block.announced = size;
@@ -1237,6 +1321,44 @@ impl Assembler {
             }
         }
         block.size_image(&self.config);
+    }
+
+    /// [`AssemblyConfig::image`], unless a leader has said something else.
+    fn told_image(&self) -> Option<LeaderInfo> {
+        self.config.image.filter(|_| !self.warned.other_image)
+    }
+
+    /// A leader says something else than [`AssemblyConfig::image`], which counts for no
+    /// block any more. Those without a leader, the one of this leader too, are measured
+    /// without it from now on. Their leaders are still not asked for.
+    fn forget_told_image(&mut self, leader: &GvspLeader) {
+        self.warned.other_image = true;
+        let says = |width, height, code| (width, height, PixelFormat::from_code(code));
+        let image = leader.image.as_ref();
+        warn!(
+            payload_type = format_args!("{:#06x}", leader.payload_type),
+            sent = ?image.map(|image| says(image.width, image.height, image.pixel_format)),
+            told = ?self.config.image.map(|told| says(told.width, told.height, told.pixel_format)),
+            "the camera does not send the image that the stream was told, or sends chunks or \
+             padding with it: from now on a frame needs its leader"
+        );
+        for block in &mut self.in_flight {
+            if block.told.take().is_none() || block.leader_payload_type.is_some() {
+                continue;
+            }
+            block.planned = self.config.payload_size.unwrap_or(0);
+            block.announced = block.planned;
+            block.announced_packets = 0;
+            block.image_packets = 0;
+            // Packets beyond the trailer were only missing by that image.
+            if let (Some(resend), Some(trailer)) = (block.resend.as_mut(), &block.trailer) {
+                resend.trailer(trailer.last_payload_id.saturating_add(1));
+            }
+            // It may have been complete, and wait for an older one to leave.
+            if let Some(Resolution::Frame(FrameStatus::Complete)) = block.resolved {
+                block.resolved = None;
+            }
+        }
     }
 
     /// Bytes a block's buffer may grow to: [`ESTIMATE_CAP`], or `PayloadSize`
@@ -1428,7 +1550,8 @@ impl Assembler {
     fn try_complete(&mut self, index: usize, now: Instant) {
         let delay = self.config.resend.delay;
         let block = &mut self.in_flight[index];
-        if block.resolved.is_some() || block.unsupported || block.leader.is_none() {
+        let unknown = block.leader.is_none() && block.told.is_none();
+        if block.resolved.is_some() || block.unsupported || unknown {
             return;
         }
         let (Some(trailer), Some(last)) = (&block.trailer, block.last_data_packet()) else {
@@ -1436,7 +1559,9 @@ impl Assembler {
         };
         let counted = trailer.last_payload_id;
         if block.is_whole() {
-            block.resolved = Some(Resolution::Frame(FrameStatus::Complete));
+            if block.image().is_some() {
+                block.resolved = Some(Resolution::Frame(FrameStatus::Complete));
+            }
         } else if block.bitmap.first_n_complete(counted as usize)
             && let Some(resend) = block.resend.as_mut()
         {
@@ -1483,7 +1608,7 @@ impl Assembler {
             let holes = (0..block.highest_payload_id as usize)
                 .filter(|slot| !block.bitmap.contains(*slot))
                 .count() as u64;
-            let leader = u64::from(block.leader_payload_type.is_none());
+            let leader = u64::from(block.needs_leader());
             self.stats.record_missing_packets(holes + 1 + leader);
             if block
                 .resend
@@ -1525,6 +1650,7 @@ impl Assembler {
                 Resolution::Frame(status) => status,
             };
             let expected_size = expected_size(&block, status, self.config.packet_size);
+            let leader = block.image();
             let mut buffer = std::mem::take(&mut block.buffer);
             buffer.truncate(block.extent);
             let (trailer_size_y, trailer_type) = match block.trailer.take() {
@@ -1534,7 +1660,7 @@ impl Assembler {
             out.push(AssembledBlock {
                 block_id: block.block_id,
                 status,
-                leader: block.leader,
+                leader,
                 payload_type: block.leader_payload_type.or(trailer_type).unwrap_or(0),
                 payload: Bytes::from(buffer),
                 trailer_size_y,
@@ -1626,7 +1752,10 @@ fn missing_with_trailer(block: &BlockInFlight) -> u32 {
         .filter(|slot| !block.bitmap.contains(*slot))
         .count()
         + (last - tracked);
-    let missing = holes + usize::from(block.leader_payload_type.is_none());
+    // Where all data are in and they are not [`AssemblyConfig::image`], nobody knows
+    // what they are: the leader is missing after all.
+    let other = block.leader_payload_type.is_none() && holes == 0 && block.image().is_none();
+    let missing = holes + usize::from(block.needs_leader() || other);
     u32::try_from(missing).unwrap_or(u32::MAX)
 }
 
@@ -1699,7 +1828,7 @@ mod tests {
         let leader = block.leader.expect("leader kept");
         assert_eq!(
             (leader.width, leader.height, leader.timestamp),
-            (64, 32, 0xABCD)
+            (64, 32, Some(0xABCD))
         );
         assert_eq!(block.trailer_size_y, Some(32));
         assert_eq!(asm.in_flight(), 0);
@@ -2513,7 +2642,7 @@ mod tests {
     fn an_image_above_the_buffer_limit_is_not_sized() {
         let sized = |width, lines, pixel_format, payload_size| {
             let leader = LeaderInfo {
-                timestamp: 0,
+                timestamp: Some(0),
                 pixel_format,
                 width,
                 height: lines,
@@ -5184,5 +5313,438 @@ mod tests {
             }
             assert!(ids.windows(2).all(|w| w[0] < w[1]), "seed {seed}: {ids:?}");
         }
+    }
+
+    /// A block of `count` full data packets.
+    fn block_of(id: u64, count: u32) -> Vec<Datagram> {
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+        let pixels = image(count as usize * stride, 80 + id as u32);
+        block_datagrams(&spec(id, stride as u32, count), &pixels)
+    }
+
+    /// The same with an empty data packet before the trailer.
+    fn ending_empty(mut datagrams: Vec<Datagram>) -> Vec<Datagram> {
+        let at = datagrams.len() - 1;
+        renumber_trailer(&mut datagrams, at as u32 + 1);
+        let mut empty = datagrams[at - 1].clone();
+        empty.packet_id = at as u32;
+        empty.bytes.truncate(GVSP_HEADER_SIZE);
+        empty.bytes[5..8].copy_from_slice(&(at as u32).to_be_bytes()[1..]);
+        datagrams.insert(at, empty);
+        datagrams
+    }
+
+    /// A patient assembler that is told the image of [`block_of`] with `count` packets.
+    fn told_assembler(count: u32) -> Assembler {
+        let mut asm = patient_assembler(1.0);
+        let mut config = asm.config();
+        config.image = Some(LeaderInfo {
+            timestamp: None,
+            pixel_format: MONO8,
+            width: payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE) as u32,
+            height: count,
+            padding_x: 0,
+        });
+        asm.set_config(config);
+        asm
+    }
+
+    /// Where the caller has said what every block holds, a lost leader is no loss, and it
+    /// is never asked for. What was lost with it is.
+    #[test]
+    fn a_told_image_is_whole_without_its_leader() {
+        let datagrams = block_of(5, 40);
+        for lost in [1, 4] {
+            let mut asm = told_assembler(40);
+            let t0 = Instant::now();
+            let mut out = feed(&mut asm, &datagrams[lost..], t0);
+            let asked: Vec<_> = (0..200)
+                .flat_map(|ms| due(&mut asm, t0 + ms * MS))
+                .collect();
+            if lost == 1 {
+                assert_eq!((out.len(), asked.len()), (1, 0));
+            } else {
+                assert!(out.is_empty() && !asked.is_empty());
+                let ids = |r: &ResendRequest| (r.block_id, r.first, r.last);
+                assert!(asked.iter().all(|r| ids(r) == (5, 1, 3)), "{asked:?}");
+                out = feed(&mut asm, &datagrams[1..4], t0 + 200 * MS);
+            }
+            let block = &out[0];
+            assert_eq!(block.status, FrameStatus::Complete);
+            assert_eq!(block.leader, asm.config().image);
+            assert_eq!(block.payload_type, 1);
+            assert_eq!(block.payload, image(40 * 540, 85));
+            // A leader that was only slow belongs to nothing any more.
+            assert!(feed(&mut asm, &datagrams[..1], t0 + 201 * MS).is_empty());
+            assert_eq!(asm.in_flight(), 0);
+        }
+        // The image also says where the block ends, so a lost trailer is asked for, whatever
+        // `PayloadSize` says. It is all that is missing.
+        for payload_size in [None, Some(46 * 540)] {
+            let (mut asm, t0) = (told_assembler(40), Instant::now());
+            let mut config = asm.config();
+            config.payload_size = payload_size;
+            asm.set_config(config);
+            feed(&mut asm, &datagrams[1..41], t0);
+            let asked: Vec<_> = (0..20).flat_map(|ms| due(&mut asm, t0 + ms * MS)).collect();
+            assert!(!asked.is_empty() && asked.iter().all(|r| (r.first, r.last) == (41, 41)));
+            let out: Vec<_> = (20..2_000)
+                .flat_map(|ms| {
+                    due(&mut asm, t0 + ms * MS);
+                    poll(&mut asm, t0 + ms * MS)
+                })
+                .collect();
+            assert_eq!((out.len(), out[0].status), (1, FrameStatus::TrailerMissing));
+            assert_eq!(out[0].expected_size, payload_size.or(Some(40 * 540)));
+            assert_eq!(asm.stats.snapshot().packets_missing, 1);
+        }
+    }
+
+    /// What the leader's size proves, the told one does too: that the data ended before an
+    /// empty packet (SR-35), and that a trailer whose id is too low leaves some out (SR-36).
+    #[test]
+    fn a_told_image_says_how_many_packets_there_are() {
+        // 0: the trailer does not say the height.
+        for size_y in [40, 0] {
+            let (mut asm, t0) = (told_assembler(40), Instant::now());
+            let out = feed(&mut asm, &ending_empty(block_of(5, 40))[1..], t0);
+            assert_eq!((out.len(), out[0].status), (1, FrameStatus::Complete));
+            let mut spec = spec(6, 540, 40);
+            spec.size_y = size_y;
+            let mut sixth = block_datagrams(&spec, &image(40 * 540, 6));
+            renumber_trailer(&mut sixth, 38);
+            // The last packet has come, two before it have not.
+            feed(&mut asm, &sixth[1..38], t0);
+            assert!(feed(&mut asm, &sixth[40..], t0).is_empty(), "{size_y}");
+            let asked: Vec<_> = (0..20).flat_map(|ms| due(&mut asm, t0 + ms * MS)).collect();
+            assert!(!asked.is_empty() && asked.iter().all(|r| (r.first, r.last) == (38, 39)));
+            let out = feed(&mut asm, &sixth[38..40], t0 + 20 * MS);
+            assert_eq!((out.len(), out[0].status), (1, FrameStatus::Complete));
+            assert_eq!(out[0].payload, image(40 * 540, 6));
+        }
+    }
+
+    /// A block that comes with its leader keeps what that says, and one that stays without
+    /// data lacks only these.
+    #[test]
+    fn a_told_image_changes_nothing_where_the_leader_comes() {
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE) as u32;
+        let mut spec = spec(5, stride, 3);
+        spec.timestamp = 77;
+        for datagrams in every_order(&block_datagrams(&spec, &image(3 * 540, 1))) {
+            let mut asm = told_assembler(3);
+            let out = feed(&mut asm, &datagrams, Instant::now());
+            assert_eq!((out.len(), out[0].status), (1, FrameStatus::Complete));
+            let last = datagrams.last().expect("five datagrams").packet_id;
+            let timestamp = out[0].leader.and_then(|leader| leader.timestamp);
+            assert_eq!(timestamp, (last != 0).then_some(77));
+        }
+        let mut asm = told_assembler(40);
+        let mut config = asm.config();
+        config.resend.enabled = false;
+        asm.set_config(config);
+        let (mut datagrams, t0) = (block_of(5, 40), Instant::now());
+        datagrams.remove(7);
+        feed(&mut asm, &datagrams[1..], t0);
+        let out = poll(&mut asm, t0 + DEFAULT_BLOCK_TIMEOUT);
+        let lacks_one = FrameStatus::Incomplete { missing_packets: 1 };
+        assert_eq!((out.len(), out[0].status), (1, lacks_one));
+        assert_eq!(out[0].leader, asm.config().image);
+    }
+
+    /// Without its leader, a block that is not just the told image stays incomplete.
+    #[test]
+    fn a_block_that_is_not_the_told_image_needs_its_leader() {
+        let chunks = |spec: &mut BlockSpec| spec.payload_type = 0x4001;
+        let (narrow, wide) = (
+            |spec: &mut BlockSpec| spec.size_y = 80,
+            |spec: &mut BlockSpec| spec.size_y = 20,
+        );
+        let (no_lines, cut_short) = (
+            |spec: &mut BlockSpec| spec.size_y = 0,
+            |spec: &mut BlockSpec| spec.size_y = 30,
+        );
+        let same = |_: &mut BlockSpec| {};
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+        for (case, bytes, edit) in [
+            ("just that", 40 * stride, &same as &dyn Fn(&mut BlockSpec)),
+            ("just that, its lines not said", 40 * stride, &no_lines),
+            ("cut short", 30 * stride, &cut_short),
+            ("a line more", 41 * stride, &same),
+            ("a line less", 39 * stride, &same),
+            ("a byte less", 40 * stride - 1, &same),
+            ("half as wide, twice as high", 40 * stride, &narrow),
+            ("twice as wide, half as high", 40 * stride, &wide),
+            ("chunks", 40 * stride, &chunks),
+        ] {
+            let mut asm = told_assembler(40);
+            let mut spec = spec(5, stride as u32, 40);
+            edit(&mut spec);
+            let (datagrams, t0) = (block_datagrams(&spec, &image(bytes, 1)), Instant::now());
+            let mut out = feed(&mut asm, &datagrams[1..], t0);
+            assert_eq!(out.len(), usize::from(case.starts_with("just")), "{case}");
+            for ms in 0..2_000 {
+                let asked = due(&mut asm, t0 + ms * MS);
+                assert!(asked.iter().all(|r| r.first > 0), "{case}: {asked:?}");
+                out.extend(poll(&mut asm, t0 + ms * MS));
+            }
+            let status = match case.starts_with("just") {
+                true => FrameStatus::Complete,
+                false => FrameStatus::Incomplete { missing_packets: 1 },
+            };
+            assert_eq!((out.len(), out[0].status), (1, status), "{case}");
+        }
+        // One that is, whose trailer reports an error, lacks nothing.
+        let (mut asm, stats) = resend_assembler();
+        asm.set_config(told_assembler(40).config());
+        let mut spec = spec(5, stride as u32, 40);
+        spec.trailer_status = 0x8FFF;
+        let datagrams = block_datagrams(&spec, &image(40 * stride, 1));
+        let out = feed(&mut asm, &datagrams[1..], Instant::now());
+        assert!(matches!(out[0].status, FrameStatus::DeviceStatus(_)));
+        assert_eq!(stats.snapshot().packets_missing, 0);
+    }
+
+    /// The Manta G-125B rounds up the bytes of a packed image, not of each line. PFNC packs
+    /// the pixels in groups.
+    #[test]
+    fn a_told_image_may_end_in_the_middle_of_a_packed_line() {
+        for (width, height, bytes, whole) in [
+            (1291, 963, 1_864_849, 0),
+            (1291, 963, 1_864_850, 1),
+            (1291, 963, 1_865_331, 1),
+            (1291, 963, 1_865_332, 0),
+            (1291, 963, 1_864_851, 1),
+            (1291, 963, 1_864_852, 0),
+            // Two pixels in three bytes: 360 pairs, and one pixel in two bytes or three.
+            (721, 1, 1_081, 0),
+            (721, 1, 1_082, 1),
+            (721, 1, 1_083, 1),
+            (721, 1, 1_084, 0),
+        ] {
+            let mut spec = spec(1, width, height);
+            spec.pixel_format = MONO12_PACKED;
+            let (mut asm, _) = resend_assembler();
+            let mut config = asm.config();
+            config.image = Some(LeaderInfo {
+                timestamp: None,
+                pixel_format: MONO12_PACKED,
+                width,
+                height,
+                padding_x: 0,
+            });
+            asm.set_config(config);
+            let datagrams = block_datagrams(&spec, &image(bytes, 63));
+            let out = feed(&mut asm, &datagrams[1..], Instant::now());
+            assert_eq!(out.len(), whole, "{width} x {height}: {bytes}");
+        }
+    }
+
+    /// The told image gives a buffer no more room than a leader does.
+    #[test]
+    fn a_told_image_does_not_get_any_amount_of_memory() {
+        let (mut asm, mut config) = (told_assembler(40), told_assembler(40).config());
+        config.image = config.image.map(|image| LeaderInfo {
+            width: u32::MAX,
+            height: u32::MAX,
+            ..image
+        });
+        asm.set_config(config);
+        assert!(feed(&mut asm, &block_of(5, 40)[1..2], Instant::now()).is_empty());
+        assert_eq!(asm.in_flight[0].buffer.len(), ESTIMATE_CAP);
+        assert!(asm.in_flight[0].announced > ESTIMATE_CAP);
+    }
+
+    /// Once a leader says something else than the caller, nobody knows what a block without
+    /// one holds, though it may have the right size. Blocks in flight are no exception.
+    #[test]
+    fn a_leader_that_says_something_else_ends_the_told_image() {
+        let stride = payload_stride(PACKET_SIZE, GVSP_HEADER_SIZE);
+        let other_format = |spec: &mut BlockSpec| spec.pixel_format = 0x0108_0009;
+        let chunks = |spec: &mut BlockSpec| spec.payload_type = 0x4001;
+        let only_chunks = |spec: &mut BlockSpec| spec.payload_type = 0x0004;
+        let a_file = |spec: &mut BlockSpec| spec.payload_type = 0x0003;
+        let padding = |spec: &mut BlockSpec| spec.padding_x = 4;
+        for (case, edit) in [
+            ("another format", &other_format as &dyn Fn(&mut BlockSpec)),
+            ("bytes after every line", &padding),
+            ("chunks behind the image", &chunks),
+            ("nothing but chunks", &only_chunks),
+            ("a file", &a_file),
+        ] {
+            let (mut asm, t0) = (told_assembler(40), Instant::now());
+            // Block 5 lacks its leader and packet 7.
+            let mut fifth = block_of(5, 40);
+            let seventh = fifth.remove(7);
+            assert!(feed(&mut asm, &fifth[1..], t0).is_empty());
+            let mut other = spec(6, stride as u32, 40);
+            edit(&mut other);
+            feed(
+                &mut asm,
+                &block_datagrams(&other, &image(40 * stride, 9)),
+                t0,
+            );
+            assert!(feed(&mut asm, &[seventh], t0).is_empty(), "{case}");
+            assert!(feed(&mut asm, &block_of(7, 40)[1..], t0).is_empty());
+            let mut out = Vec::new();
+            for ms in 0..2_000 {
+                due(&mut asm, t0 + ms * MS);
+                out.extend(poll(&mut asm, t0 + ms * MS));
+            }
+            let whole = |block: &&AssembledBlock| block.status.is_complete();
+            let whole: Vec<_> = out.iter().filter(whole).map(|b| b.block_id).collect();
+            assert!(whole.iter().all(|id| *id == 6), "{case}: {whole:?}");
+        }
+    }
+
+    /// Such a leader may come late: when its block was whole by the told image and waits for
+    /// an older one, or has left already.
+    #[test]
+    fn a_leader_that_comes_late_ends_the_told_image_too() {
+        for waits in [true, false] {
+            let (mut asm, t0) = (told_assembler(40), Instant::now());
+            let mut other = spec(6, 540, 40);
+            other.pixel_format = 0x0108_0009;
+            let sixth = block_datagrams(&other, &image(40 * 540, 9));
+            let mut fifth = block_of(5, 40);
+            let seventh = fifth.remove(7);
+            if waits {
+                feed(&mut asm, &fifth, t0);
+            }
+            assert_eq!(feed(&mut asm, &sixth[1..], t0).is_empty(), waits);
+            assert!(feed(&mut asm, &sixth[..1], t0).is_empty());
+            if waits {
+                let out = feed(&mut asm, &[seventh], t0);
+                let formats = out.iter().map(|b| b.leader.map(|l| l.pixel_format));
+                let formats: Vec<_> = formats.collect();
+                assert_eq!(formats, [Some(MONO8), Some(0x0108_0009)]);
+            }
+            assert!(
+                feed(&mut asm, &block_of(7, 40)[1..], t0).is_empty(),
+                "{waits}"
+            );
+        }
+    }
+
+    /// The block with the leader that says something else is asked for as any other: up to
+    /// `PayloadSize`, which counts the chunks.
+    #[test]
+    fn the_end_of_a_block_with_chunks_is_asked_for_whatever_was_told() {
+        for payload_type in [0x0004, 0x4001] {
+            let (mut asm, t0) = (told_assembler(40), Instant::now());
+            let mut config = asm.config();
+            config.payload_size = Some(46 * 540);
+            asm.set_config(config);
+            let mut spec = spec(5, 540, 40);
+            spec.payload_type = payload_type;
+            let datagrams = block_datagrams(&spec, &image(46 * 540, 3));
+            assert_eq!(datagrams.len(), 48);
+            feed(&mut asm, &datagrams[..45], t0);
+            let asked = (0..80).flat_map(|ms| due(&mut asm, t0 + ms * MS));
+            let asked: Vec<_> = asked.map(|r| (r.first, r.last)).collect();
+            assert_eq!(asked.first(), Some(&(45, 47)), "{payload_type:#x}");
+        }
+    }
+
+    /// Blocks in flight go on as in a stream that was told nothing, whatever they lack.
+    #[test]
+    fn a_wrong_image_leaves_no_trace() {
+        let run = |told: Option<u32>, lines: u32, lost: u32, leader_comes: bool| {
+            let mut asm = told.map_or_else(|| patient_assembler(1.0), told_assembler);
+            let mut config = asm.config();
+            config.resend.enabled = false;
+            asm.set_config(config);
+            let mut fifth = ending_empty(block_of(5, lines));
+            let leader = fifth.remove(0);
+            fifth.retain(|datagram| datagram.packet_id != lost);
+            let t0 = Instant::now();
+            let mut out = feed(&mut asm, &fifth, t0);
+            out.extend(feed(&mut asm, &block_of(6, 30)[..1], t0));
+            if leader_comes {
+                out.extend(feed(&mut asm, &[leader], t0));
+            }
+            out.extend(poll(&mut asm, t0 + DEFAULT_BLOCK_TIMEOUT));
+            let seen = |b: &AssembledBlock| {
+                let size = (b.expected_size, b.trailer_size_y);
+                (b.block_id, b.status, b.leader, size, b.payload.clone())
+            };
+            let out: Vec<_> = out.iter().map(seen).collect();
+            (out, asm.stats.snapshot().packets_missing)
+        };
+        for (lines, told) in [(40, 80), (40, 20), (40, 41)] {
+            for lost in [0, 7, 39, 40, 41, 42] {
+                for leader_comes in [true, false] {
+                    let (told_wrong, never_told) = (
+                        run(Some(told), lines, lost, leader_comes),
+                        run(None, lines, lost, leader_comes),
+                    );
+                    assert_eq!(told_wrong, never_told, "{told}, {lost}, {leader_comes}");
+                }
+            }
+        }
+    }
+
+    /// The leader of a block in flight may itself come late and say that the image is larger.
+    /// The rest is then asked for, and nothing twice.
+    #[test]
+    fn a_late_leader_says_how_many_packets_are_missing() {
+        let (mut asm, t0) = (told_assembler(40), Instant::now());
+        // Two packets a line, and a trailer whose id is too low.
+        let pixels = image(80 * 540, 3);
+        let mut datagrams = block_datagrams(&spec(5, 1080, 40), &pixels);
+        renumber_trailer(&mut datagrams, 38);
+        feed(&mut asm, &datagrams[1..38], t0);
+        feed(&mut asm, &datagrams[81..], t0);
+        feed(&mut asm, &datagrams[..1], t0 + MS);
+        let asked = (1..10).flat_map(|ms| due(&mut asm, t0 + ms * MS));
+        let asked: Vec<_> = asked.map(|r| (r.first, r.last)).collect();
+        assert_eq!(asked, [(38, 80)]);
+        let out = feed(&mut asm, &datagrams[38..81], t0 + 10 * MS);
+        assert_eq!((out.len(), out[0].status), (1, FrameStatus::Complete));
+        assert_eq!(out[0].payload, pixels);
+    }
+
+    /// Nor is anything asked for by its size.
+    #[test]
+    fn nothing_is_asked_for_by_the_size_of_a_wrong_image() {
+        // Neither the leader nor the trailer of block 5 comes; or only its trailer, and the
+        // image is told to be twice as wide.
+        for (sent, width, height) in [(1..41, 540, 80), (1..42, 1080, 40)] {
+            let (mut asm, t0) = (told_assembler(80), Instant::now());
+            let mut config = asm.config();
+            config.image = config.image.map(|told| LeaderInfo {
+                width,
+                height,
+                ..told
+            });
+            asm.set_config(config);
+            feed(&mut asm, &block_of(5, 40)[sent], t0);
+            feed(&mut asm, &block_of(6, 30)[..1], t0);
+            let asked: Vec<_> = (0..80).flat_map(|ms| due(&mut asm, t0 + ms * MS)).collect();
+            assert!(asked.iter().all(|r| r.block_id != 5), "{width}: {asked:?}");
+        }
+    }
+
+    /// A block that was complete by the told image, and waits for an older one to leave, needs
+    /// its leader once that image counts for nothing.
+    #[test]
+    fn a_block_that_waits_needs_its_leader_once_the_told_image_ends() {
+        let (mut asm, t0) = (told_assembler(40), Instant::now());
+        let (mut fifth, sixth) = (block_of(5, 40), block_of(6, 40));
+        let seventh = fifth.remove(7);
+        let mut other = spec(7, 540, 40);
+        other.pixel_format = 0x0108_0009;
+        feed(&mut asm, &fifth, t0);
+        assert!(feed(&mut asm, &sixth[1..], t0).is_empty());
+        let other = block_datagrams(&other, &image(40 * 540, 9));
+        assert!(feed(&mut asm, &other, t0).is_empty());
+        let mut out = feed(&mut asm, &[seventh], t0);
+        assert_eq!((out.len(), out[0].block_id), (1, 5));
+        out.extend((0..2_000).flat_map(|ms| {
+            due(&mut asm, t0 + ms * MS);
+            poll(&mut asm, t0 + ms * MS)
+        }));
+        let whole: Vec<_> = out.iter().map(|b| b.status.is_complete()).collect();
+        assert_eq!(whole, [true, false, true]);
     }
 }

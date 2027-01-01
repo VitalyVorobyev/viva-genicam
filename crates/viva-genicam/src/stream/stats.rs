@@ -39,7 +39,8 @@ const EWMA_ALPHA: f64 = 0.2;
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct StreamStats {
-    /// Frames handed to the application with every packet present.
+    /// Frames handed to the application with every packet present, but for the
+    /// leader where the stream was told its image (`FrameStream::set_image`).
     pub frames_complete: u64,
     /// Frames closed without that: packets missing, no trailer, or an error
     /// status from the device. Counted whether or not the stream delivers

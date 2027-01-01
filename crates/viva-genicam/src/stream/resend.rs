@@ -246,6 +246,14 @@ pub(crate) enum Answer {
 }
 
 impl ResendState {
+    /// For a block that does not need its leader, which is never asked for.
+    pub(super) fn without_leader() -> Self {
+        Self {
+            frontier: LEADER + 1,
+            ..Self::default()
+        }
+    }
+
     /// Packet `id` arrived at `now`. Returns whether it had been asked for.
     pub(super) fn arrived(&mut self, id: u32, now: Instant, delay: Duration) -> bool {
         if id >= self.frontier {
@@ -412,8 +420,9 @@ impl ResendState {
     }
 
     /// The trailer, packet `id`, arrived: nothing beyond it belongs to the
-    /// block.
+    /// block, unless [`Self::beyond_trailer`] says so after this.
     pub(super) fn trailer(&mut self, id: u32) {
+        self.beyond_trailer = false;
         self.gaps.retain(|g| g.first < id);
         if let Some(last) = self.gaps.last_mut() {
             last.last = last.last.min(id.saturating_sub(1));
@@ -423,7 +432,8 @@ impl ResendState {
 
     /// The block goes on past its trailer, packet `trailer` (SR-36), without
     /// the packets `missing`, in ascending order: ask for them from `due` on,
-    /// in the same way as any others. Only the first call opens gaps.
+    /// in the same way as any others. Only the first call after [`Self::trailer`]
+    /// opens gaps.
     pub(super) fn beyond_trailer(
         &mut self,
         trailer: u32,

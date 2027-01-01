@@ -546,6 +546,7 @@ class Camera:
         resend_budget: Optional[float] = None,
         resend_max_requests: Optional[int] = None,
         resend_retry_ms: Optional[float] = None,
+        image: Optional[tuple[int, int, str]] = None,
     ) -> FrameStream:
         """Open a frame stream (context-manager yielding ``Frame`` objects).
 
@@ -578,6 +579,11 @@ class Camera:
         3), and ``resend_retry_ms`` the time between two requests for it
         (default 20). Raise them where several cameras share a link that they
         overload for a moment: see "Packet resend" in the book.
+        ``image`` is what every frame holds, as ``(width, height, pixel_format)``,
+        without chunk data or padding. A frame that lost its leader is then
+        complete if everything else came, but its ``ts_dev`` and ``ts_host`` are
+        ``None``, and a lost leader is not asked for. Once a leader says something
+        else, every frame needs its leader again.
 
         ``deliver_incomplete=True`` also hands out frames that lost packets,
         their ``status`` saying how; by default only complete frames come out.
@@ -605,6 +611,7 @@ class Camera:
             resend_budget,
             resend_max_requests,
             resend_retry_ms,
+            image,
         )
         return FrameStream(native, self, controls=not monitor)
 

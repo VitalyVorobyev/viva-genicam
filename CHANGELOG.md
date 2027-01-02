@@ -10,12 +10,22 @@ release opens with what to read before upgrading.
 
 ## [Unreleased]
 
+### Changed
+
+- **The limit on how much of a frame is asked for again can be larger than 1**
+  (`FrameStream::set_resend_budget`, Python `resend_budget`). While several cameras
+  overload a link, packets that are sent again get lost again, and a large frame
+  then needs more requests than it has packets. The default is still a quarter
+  ([#291]).
+
 ### Fixed
 
 - **A GigE camera whose port is closed is noticed as gone.** When the host
   refused the keepalive's probes instead of letting them time out,
   `GigeRegisterIo::keepalive_unanswered` stayed at 0, and Viva Studio could go
   on showing the camera as connected ([#289]).
+
+[#291]: https://github.com/VitalyVorobyev/viva-genicam/pull/291
 
 ## Releases
 

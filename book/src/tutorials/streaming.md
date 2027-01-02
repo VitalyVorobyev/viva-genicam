@@ -416,6 +416,11 @@ ends instead, the packet is dropped, counted in `packets_ignored_untrusted`, and
 once more, within the limits below. Between two frames, such a packet is used at once. This
 catches most of the wrong packets, not all.
 
+With many packets lost, a Basler acA4024-8gm sometimes sent packets of a frame that it had
+not begun yet, instead of those that it was asked for. So packets from the middle of a
+frame wait if that frame is not even the next one. If the camera goes on with an older
+frame, they are dropped, and counted in `packets_ignored_untrusted` as well.
+
 Requests leave from the stream's own socket for the camera's control port
 (UDP 3956), and the packets come back on the stream. A firewall that admits
 the stream needs nothing more.

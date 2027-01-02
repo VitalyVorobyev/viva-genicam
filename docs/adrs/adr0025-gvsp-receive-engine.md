@@ -640,3 +640,37 @@ blocks were right with it: 96.7% instead of 95.3% in the 5,400 whose pixels we c
 Where the two cameras sent more than their link carries, fewer were: 11.1% instead of
 12.4%. A camera that does not mark what it sends again, such as a Basler acA4024-8gm, is
 not affected.
+
+**2026-12-30 amendment (#290):** a few packets from the middle of a block do not start that
+block, unless it is the next one.
+
+A Basler acA4024-8gm (firmware V2.1-0) sent large frames without a pause while many of its
+packets were lost and asked for again. For some requests it sent packets of a block that it
+had not begun. For packet 339 of block 116, which it was just sending, it sent packet 533 of
+block 135. The engine took that for the start of block 135. It asked for packets 1 to 532,
+nearly all of which the camera refused one by one, and the real next blocks were late: eight
+of them, from 118 to 133, as the camera left numbers out. We think that the memory of the
+lost packet was in use for a newer block, but cannot look into it.
+
+**The rule.** Packets from the middle of a block, that is, all but 0 and 1, wait if the block
+is not even the next one. If the camera goes on with an older block, or begins to count
+again, they are dropped and counted in `packets_ignored_untrusted`. Their block has begun
+
+- when its first packets or those of a newer block come,
+- when nothing comes for 5 ms, or
+- when more of them have come than were asked for of older blocks, and more than 8.
+
+Then they are used. The last point holds because such packets come instead of others. Most
+came alone or in twos, but in both of two recordings of 25 seconds there was a group of more
+than 200. The next block still starts with any of its packets, as packets of neighbouring
+blocks may be swapped on the way.
+
+The price: a block that is not the next one, and has lost packets 0 and 1, starts a little
+later. If it is short, that can be too late to ask for its leader, and it stays incomplete.
+
+Measured with 2048x1536 at 40 MB/s, in turns. With 40% of all packets dropped, three runs of
+25 seconds each, 41,486 packets of real blocks were thrown away as late without the rule and
+none with it. The engine gave out 231 of the 330 blocks that the camera sent, and 287 of 298.
+With 10% and 20% dropped no such packet came, and nothing changed. With 60% dropped and a
+resend budget of 10, more than can be set today, the camera ended up answering no resend
+request any more in 5 of 25 runs, until it was reset, and in none of 20 with the rule.

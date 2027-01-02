@@ -78,7 +78,9 @@ pub struct StreamStats {
     pub packets_ignored_foreign: u64,
     /// Data packets that the camera sent again right before the end of a
     /// frame. A FLIR Blackfly S sends many of these with wrong bytes, so they
-    /// are not used, and are asked for once more if the limits allow.
+    /// are not used, and are asked for once more if the limits allow. Also
+    /// packets of a frame that the camera had not begun: a Basler acA4024-8gm
+    /// sometimes sends one instead of a lost packet.
     pub packets_ignored_untrusted: u64,
     /// Data packets, other than a block's last, whose length is not the
     /// stride the packet size implies. They are not used: a frame that had
@@ -152,7 +154,8 @@ pub(crate) enum IgnoredPacket {
     ErrorStatus,
     /// From an address other than the camera's.
     Foreign,
-    /// Sent again right before the end of a block, so its bytes may be wrong.
+    /// Sent again right before the end of a block, so its bytes may be wrong,
+    /// or from the middle of a block that has not begun.
     Untrusted,
 }
 

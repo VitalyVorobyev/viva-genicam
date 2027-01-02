@@ -409,6 +409,15 @@ asked for the leader of a frame that it no longer has, until a new unicast strea
 opened. So where frames follow each other closely, a frame whose leader is lost may
 stay incomplete.
 
+A stream that knows what the camera sends can do without leaders. Say it before you start
+the acquisition, with `FrameStream::set_image(640, 480, PixelFormat::Mono16)`, or
+`image=(640, 480, "Mono16")` in Python. A frame that lost its leader is then complete if
+everything else came, and no lost leader is asked for. Such a frame has no timestamps
+(`ts_dev` and `ts_host`), as only the leader carries the camera's time, and no counter
+shows it. So do not use this if you need the time of every frame. It is for images of one
+size, without chunk data and without padding. If a leader says something else, every frame needs its
+leader again, and the log has a warning. (The Python package shows no log.)
+
 A Blackfly S also sends some packets again with wrong bytes, right before the end of a
 frame, and most of them look like good ones. So while a frame is being sent, a packet that
 the camera marks as sent again waits until more data of that frame have come. If the frame

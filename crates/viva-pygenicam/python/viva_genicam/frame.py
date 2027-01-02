@@ -15,7 +15,8 @@ if TYPE_CHECKING:
 class FrameStatus(str, Enum):
     """How a frame's block ended, as ``viva_genicam::FrameStatus`` names it."""
 
-    #: Every packet arrived and the camera reported success.
+    #: Every packet arrived and the camera reported success. In a stream opened
+    #: with ``image=``, the leader may be missing: ``Frame.ts_dev`` is then ``None``.
     COMPLETE = "Complete"
     #: The trailer arrived, packets did not: ``Frame.missing_packets`` of
     #: them, whose bytes are zero in the payload.

@@ -13,6 +13,7 @@ use viva_fake_gige::{BlockSpec, Datagram, block_datagrams, chunk_payload, image_
 use viva_fake_gige::{MONO8, MONO12_PACKED, PacketScript, ScriptStep};
 use viva_genicam::StreamStats;
 use viva_genicam::{FrameStatus, FrameStream, GenicamError};
+use viva_pfnc::PixelFormat;
 
 /// Sends datagrams to a `FrameStream` listening on its own ephemeral port.
 struct Harness {
@@ -615,6 +616,32 @@ async fn a_stale_payload_size_still_delivers_whole_frames() {
         .expect("stream ended");
     assert!(frame.payload.as_ref() == img.as_slice());
     assert_eq!(h.stream.stats().packets_ignored_out_of_range, 0);
+}
+
+/// A stream that was told its image, where the first call counts, needs no leader. Only the
+/// leader carries the camera's time.
+#[tokio::test]
+async fn a_frame_of_the_told_image_is_complete_without_its_leader() {
+    let mut h = Harness::new(576);
+    h.stream.set_deliver_incomplete(true);
+    h.stream.set_image(64, 32, PixelFormat::Mono8);
+    h.stream.set_image(64, 16, PixelFormat::Mono8);
+    let img = image(64 * 32, 1);
+    for (id, lost) in [(1, 1), (2, 0)] {
+        let mut spec = BlockSpec::image(id, 64, 32, MONO8, 576);
+        spec.timestamp = 7;
+        h.send(&block_datagrams(&spec, &img)[lost..]);
+        let frame = tokio::time::timeout(WAIT, h.stream.next_frame())
+            .await
+            .expect("a frame")
+            .expect("stream error")
+            .expect("stream ended");
+        assert_eq!((frame.block_id, frame.status), (id, FrameStatus::Complete));
+        let geometry = (frame.width, frame.height, frame.pixel_format);
+        assert_eq!(geometry, (64, 32, PixelFormat::Mono8));
+        assert_eq!((frame.payload_type, frame.payload.as_ref()), (1, &img[..]));
+        assert_eq!(frame.ts_dev, (lost == 0).then_some(7));
+    }
 }
 
 /// The stream can be shared with, and moved to, another thread — what the

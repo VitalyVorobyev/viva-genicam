@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use tracing::{debug, warn};
 use viva_gige::{DEFAULT_RCVBUF_BYTES, RecvBuffer, wait_readable};
 
 use super::assembly::{
-    AssembledBlock, Assembler, AssemblyConfig, DEFAULT_BLOCK_TIMEOUT, payload_stride,
+    AssembledBlock, Assembler, AssemblyConfig, DEFAULT_BLOCK_TIMEOUT, LeaderInfo, payload_stride,
 };
 use super::{GenericStreamBlock, classify_completed_block};
 use viva_gige::GVSP_HEADER_SIZE;
@@ -285,6 +285,8 @@ pub(crate) struct Shared {
     block_timeout_ns: AtomicU64,
     /// `PayloadSize`; 0 when unknown.
     payload_size: AtomicU64,
+    /// See [`AssemblyConfig::image`].
+    image: OnceLock<LeaderInfo>,
     deliver_incomplete: AtomicBool,
     /// The only source accepted, as a `u32`; 0 accepts any.
     source_filter: AtomicU32,
@@ -305,6 +307,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             block_timeout_ns: AtomicU64::new(NOT_SET),
             payload_size: AtomicU64::new(0),
+            image: OnceLock::new(),
             deliver_incomplete: AtomicBool::new(false),
             source_filter: AtomicU32::new(0),
             resend_target: AtomicU64::new(0),
@@ -380,6 +383,17 @@ impl Shared {
     pub(crate) fn set_payload_size(&self, size: Option<usize>) {
         self.payload_size
             .store(size.map_or(0, |s| s as u64), Ordering::Relaxed);
+    }
+
+    /// The first call counts.
+    pub(crate) fn set_image(&self, width: u32, height: u32, pixel_format: u32) {
+        let _ = self.image.set(LeaderInfo {
+            timestamp: None,
+            pixel_format,
+            width,
+            height,
+            padding_x: 0,
+        });
     }
 
     fn payload_size(&self) -> Option<usize> {
@@ -525,6 +539,7 @@ fn run(
         let wanted = AssemblyConfig {
             packet_size,
             payload_size: shared.payload_size(),
+            image: shared.image.get().copied(),
             block_timeout,
             block_timeout_set,
             resend: shared.resend_config(),
@@ -1142,7 +1157,7 @@ mod tests {
                     block_id,
                     status: crate::FrameStatus::Complete,
                     leader: Some(super::super::assembly::LeaderInfo {
-                        timestamp: block_id * 37_000,
+                        timestamp: Some(block_id * 37_000),
                         pixel_format: viva_pfnc::PixelFormat::Mono8.code(),
                         width: 24,
                         height: 16,

@@ -70,6 +70,26 @@ def test_a_frame_that_lost_more_than_a_quarter_needs_a_larger_budget(budget, who
 
 
 @pytest.mark.parametrize(
+    ("image", "whole"),
+    [(None, False), ((640, 480, "Mono8"), True), ((640, 480, "BayerRG8"), False)],
+)
+def test_a_frame_without_its_leader_is_complete_if_its_image_is_known(image, whole):
+    """Only the leader of block 2 is lost, and this fake does not resend. The
+    leader of block 1 contradicts a wrong image, which then counts no more."""
+    with FakeGigeCamera(fps=20, packet_resend=False, drop_packets=[(DROPPED_BLOCK, 0)]) as fake:
+        cam = vg.connect_gige(fake.device_info())
+        got, _ = frames_up_to(cam, DROPPED_BLOCK + 1, deliver_incomplete=True, image=image)
+        cam.close()
+    frame = next(f for f in got if f.block_id == DROPPED_BLOCK)
+    assert frame.is_complete is whole
+    assert frame.ts_dev is None
+    if whole:
+        assert (frame.width, frame.height, frame.pixel_format) == image
+        assert frame.to_numpy().shape == (480, 640)
+    assert all(f.is_complete and f.ts_dev is not None for f in got if f is not frame)
+
+
+@pytest.mark.parametrize(
     ("option", "value", "says"),
     [
         ("resend_budget", -0.1, "from 0 to 1"),
@@ -78,9 +98,10 @@ def test_a_frame_that_lost_more_than_a_quarter_needs_a_larger_budget(budget, who
         ("resend_max_requests", 0, "at least 1"),
         ("resend_retry_ms", -1.0, "resend_retry_ms"),
         ("resend_retry_ms", float("inf"), "resend_retry_ms"),
+        ("image", (640, 480, "Mono9"), "is not the name of a pixel format"),
     ],
 )
-def test_a_resend_limit_outside_its_range_is_refused(option, value, says):
+def test_a_stream_option_that_makes_no_sense_is_refused(option, value, says):
     with FakeGigeCamera() as fake:
         cam = vg.connect_gige(fake.device_info())
         with pytest.raises(vg.ParseError, match=says):

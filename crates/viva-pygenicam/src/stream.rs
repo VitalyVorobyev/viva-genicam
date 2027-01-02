@@ -17,6 +17,7 @@ use crate::camera::{lock_open, GigeCamera, U3vCamera};
 use crate::errors::{genicam_error, parse_error, timeout_error, IntoPyErr};
 use crate::evs::PyEvsBlock;
 use crate::frame::PyFrame;
+use viva_pfnc::PixelFormat;
 
 /// Boxed so the enum costs every `PyFrameStream` one pointer whichever
 /// transport it streams.
@@ -227,6 +228,7 @@ pub(crate) struct GigeStreamRequest {
     pub resend_budget: Option<f64>,
     pub resend_max_requests: Option<u32>,
     pub resend_retry_ms: Option<f64>,
+    pub image: Option<(u32, u32, String)>,
 }
 
 pub(crate) fn build_gige_stream(
@@ -248,6 +250,7 @@ pub(crate) fn build_gige_stream(
         resend_budget,
         resend_max_requests,
         resend_retry_ms,
+        image,
     } = request;
     if auto_packet_size && packet_size.is_some() {
         return Err(parse_error(
@@ -280,6 +283,16 @@ pub(crate) fn build_gige_stream(
         .map(|ms| std::time::Duration::try_from_secs_f64(ms / 1000.0))
         .transpose()
         .map_err(|e| parse_error(format!("resend_retry_ms: {e}")))?;
+    let image = image
+        .map(
+            |(width, height, name)| match PixelFormat::from_name(&name) {
+                PixelFormat::Unknown(_) => Err(parse_error(format!(
+                    "image: {name:?} is not the name of a pixel format"
+                ))),
+                format => Ok((width, height, format)),
+            },
+        )
+        .transpose()?;
 
     let frame_stream = py.detach(|| {
         let mut guard = lock_open(&camera)?;
@@ -322,6 +335,9 @@ pub(crate) fn build_gige_stream(
         }
         if let Some(interval) = resend_retry {
             stream.set_resend_retry_interval(interval);
+        }
+        if let Some((width, height, format)) = image {
+            stream.set_image(width, height, format);
         }
         Ok::<_, PyErr>(stream)
     })?;

@@ -15,7 +15,7 @@ release opens with what to read before upgrading.
 - **A stream can be told what image the camera sends.** With
   `FrameStream::set_image` in Rust or `image=` in Python, a frame that lost its
   leader is complete if everything else came. It has no timestamps then, and a
-  lost leader is not asked for. A stream that isn't told works as before ([#PR]).
+  lost leader is not asked for. A stream that isn't told works as before ([#293]).
 
 ### Fixed
 
@@ -23,6 +23,8 @@ release opens with what to read before upgrading.
   refused the keepalive's probes instead of letting them time out,
   `GigeRegisterIo::keepalive_unanswered` stayed at 0, and Viva Studio could go
   on showing the camera as connected ([#289]).
+
+[#293]: https://github.com/VitalyVorobyev/viva-genicam/pull/293
 
 ## Releases
 

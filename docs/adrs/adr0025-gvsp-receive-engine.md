@@ -641,7 +641,7 @@ Where the two cameras sent more than their link carries, fewer were: 11.1% inste
 12.4%. A camera that does not mark what it sends again, such as a Basler acA4024-8gm, is
 not affected.
 
-**2026-12-30 amendment (#PR):** a few packets from the middle of a block do not start that
+**2026-12-30 amendment (#290):** a few packets from the middle of a block do not start that
 block, unless it is the next one.
 
 A Basler acA4024-8gm (firmware V2.1-0) sent large frames without a pause while many of its

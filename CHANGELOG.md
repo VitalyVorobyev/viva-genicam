@@ -20,7 +20,9 @@ release opens with what to read before upgrading.
   before it.** A Basler acA4024-8gm sometimes sends such packets instead of lost
   ones, if it sends large frames without a pause and many packets get lost. The
   frames in between were then thrown away as late. Such packets are now counted in
-  `packets_ignored_untrusted` ([#PR]).
+  `packets_ignored_untrusted` ([#290]).
+
+[#290]: https://github.com/VitalyVorobyev/viva-genicam/pull/290
 
 ## Releases
 

@@ -1139,6 +1139,8 @@ pub struct GigeDevice {
     socket: UdpSocket,
     remote: SocketAddr,
     control_timeout: Duration,
+    /// See [`Self::set_repeat_after`].
+    repeat_after: Option<Duration>,
     inflight_keepalive_period: Option<Duration>,
     last_command_sent: time::Instant,
     request_id: u16,
@@ -1199,6 +1201,7 @@ impl GigeDevice {
             socket,
             remote: addr,
             control_timeout: consts::CONTROL_TIMEOUT,
+            repeat_after: None,
             inflight_keepalive_period: None,
             last_command_sent: time::Instant::now(),
             request_id: 1,
@@ -1213,7 +1216,8 @@ impl GigeDevice {
     ///
     /// Applies to register/memory access, control privilege and packet resend.
     /// PENDING_ACK may extend this wait, but never shorten it. Automatic retries
-    /// retain their existing limit. Zero requests an immediate timeout.
+    /// retain their existing limit. Zero requests an immediate timeout. A command
+    /// can go out more than once per attempt, see [`Self::set_repeat_after`].
     pub fn set_control_timeout(&mut self, timeout: Duration) {
         self.control_timeout = timeout;
     }
@@ -1221,6 +1225,27 @@ impl GigeDevice {
     /// Return the acknowledgement timeout per control transaction attempt.
     pub fn control_timeout(&self) -> Duration {
         self.control_timeout
+    }
+
+    /// Send a command again while its answer is missing, within one attempt:
+    /// after this long, then after twice as long, and so on up to the control
+    /// timeout; with 60 ms that is after 60, 180 and 420 ms. `None` sends it
+    /// once per attempt, and so does zero. That is how a device is opened;
+    /// [`Self::enable_pending_ack`] sets this by what the device promises.
+    ///
+    /// A lost datagram then costs this much rather than the control timeout.
+    /// A repeat is the same datagram, request ID included, by which the device
+    /// tells it from a new command. The rest of the attempt goes without repeats
+    /// once the device has asked for more time with `PENDING_ACK`, as it has the
+    /// command, or once a heartbeat has gone out, as some devices only know the
+    /// ID of the last request.
+    pub fn set_repeat_after(&mut self, after: Option<Duration>) {
+        self.repeat_after = after.filter(|after| !after.is_zero());
+    }
+
+    /// Return when a command without an answer is sent again.
+    pub fn repeat_after(&self) -> Option<Duration> {
+        self.repeat_after
     }
 
     /// Configure control-channel probes while a transaction waits for its ACK.
@@ -1486,7 +1511,10 @@ impl GigeDevice {
             // replies to other request IDs — a delayed ACK for an earlier
             // command, an in-flight heartbeat's reply — against this attempt's
             // deadline, so they can neither be mistaken for it nor extend it.
-            match self.recv_absorbing_pending(&mut buf, request_id).await {
+            match self
+                .recv_absorbing_pending(&mut buf, request_id, &encoded)
+                .await
+            {
                 AckRecv::Received(len) => {
                     trace!(request_id, bytes = len, attempt, "received GenCP ack");
                     let ack = decode_ack(&buf[..len])?;
@@ -1580,21 +1608,21 @@ impl GigeDevice {
     /// Keep an absolute deadline so unrelated or duplicate ACKs cannot postpone
     /// a timeout, and never resend the active command merely to send a heartbeat.
     ///
-    /// `committed` says the device already has the command — it answered with
-    /// `PENDING_ACK` — so nothing on the socket may end the wait early: a
+    /// `tolerate_icmp` is set once the device has the command — it answered
+    /// with `PENDING_ACK` — so nothing on the socket may end the wait early: a
     /// resend could run it twice. An ICMP error after an in-flight heartbeat
-    /// is ignored for the same reason (TC-26): it may be the heartbeat's, and
-    /// the command it interrupts may be executing. Only an error the active
-    /// command alone can have drawn ends the wait, so an absent device still
-    /// fails fast.
+    /// or a repeat of the command is ignored for the same reason (TC-26): it may
+    /// be that datagram's, and the command it interrupts may be executing. Only
+    /// an error the first copy of the command alone can have drawn ends the wait,
+    /// so an absent device still fails fast. The caller keeps the flag, as an
+    /// attempt can take several waits.
     async fn recv_for_request(
         &mut self,
         buf: &mut [u8],
         request_id: u16,
         deadline: time::Instant,
-        committed: bool,
+        tolerate_icmp: &mut bool,
     ) -> AckRecv {
-        let mut tolerate_icmp = committed;
         loop {
             let heartbeat_deadline = self
                 .inflight_keepalive_period
@@ -1608,7 +1636,7 @@ impl GigeDevice {
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    tolerate_icmp = true;
+                    *tolerate_icmp = true;
                     if let Err(err) = self.send_inflight_keepalive(request_id).await {
                         // The command is still waiting for its answer; a lost
                         // heartbeat costs at most this period's refresh.
@@ -1619,7 +1647,7 @@ impl GigeDevice {
                 received = self.socket.recv(buf) => {
                     let len = match received {
                         Ok(len) => len,
-                        Err(err) if tolerate_icmp && is_icmp_error(&err) => {
+                        Err(err) if *tolerate_icmp && is_icmp_error(&err) => {
                             debug!(request_id, error = %err, "ignoring an ICMP error while the command is pending");
                             continue;
                         }
@@ -1651,15 +1679,54 @@ impl GigeDevice {
     /// duplicated. The GigE Vision specification instead has the controller
     /// extend its own deadline by the time the device requests and keep
     /// waiting on the same request id.
-    async fn recv_absorbing_pending(&mut self, buf: &mut [u8], request_id: u16) -> AckRecv {
-        let mut wait = self.control_timeout;
+    ///
+    /// Until then silence may mean a lost datagram, so `command` is sent again
+    /// as [`Self::set_repeat_after`] says.
+    async fn recv_absorbing_pending(
+        &mut self,
+        buf: &mut [u8],
+        request_id: u16,
+        command: &[u8],
+    ) -> AckRecv {
+        let mut deadline = time::Instant::now() + self.control_timeout;
+        let mut repeat_after = self.repeat_after;
+        let mut last_copy = self.last_command_sent;
+        let mut tolerate_icmp = false;
         let mut pending_seen = 0usize;
         loop {
-            let deadline = time::Instant::now() + wait;
+            let repeat_at = repeat_after
+                .and_then(|after| time::Instant::now().checked_add(after))
+                .filter(|&at| at < deadline);
+            let until = repeat_at.unwrap_or(deadline);
             match self
-                .recv_for_request(buf, request_id, deadline, pending_seen > 0)
+                .recv_for_request(buf, request_id, until, &mut tolerate_icmp)
                 .await
             {
+                // A heartbeat has gone out since, with an ID of its own. A Basler
+                // acA4024-8gm that gets the command again after that runs it again.
+                AckRecv::TimedOut if repeat_at.is_some() && self.last_command_sent != last_copy => {
+                    repeat_after = None;
+                }
+                AckRecv::TimedOut if repeat_at.is_some() => {
+                    debug!(
+                        request_id,
+                        ?repeat_after,
+                        "no answer, sending the command again"
+                    );
+                    // No error came back for the one before, so the device may
+                    // have it and be at work.
+                    tolerate_icmp = true;
+                    match self.socket.send(command).await {
+                        Ok(_) => self.last_command_sent = time::Instant::now(),
+                        // A send also reports the error of an earlier datagram.
+                        Err(err) if is_icmp_error(&err) => {
+                            debug!(request_id, error = %err, "ignoring an ICMP error while the command is pending");
+                        }
+                        Err(err) => return AckRecv::Io(err),
+                    }
+                    last_copy = self.last_command_sent;
+                    repeat_after = repeat_after.map(|after| after.saturating_mul(2));
+                }
                 AckRecv::Received(len) => {
                     // `recv_for_request` has already drained PENDING_ACKs for
                     // other request IDs, so this one is ours.
@@ -1674,9 +1741,12 @@ impl GigeDevice {
                         );
                         return AckRecv::TimedOut;
                     }
-                    wait = requested
+                    let wait = requested
                         .clamp(consts::CONTROL_TIMEOUT, consts::MAX_PENDING_ACK_WAIT)
                         .max(self.control_timeout);
+                    deadline = time::Instant::now() + wait;
+                    repeat_after = None;
+                    tolerate_icmp = true;
                     debug!(
                         request_id,
                         requested_ms = requested.as_millis() as u64,
@@ -2133,11 +2203,18 @@ impl GigeDevice {
     /// the others. Returns whether it is on.
     ///
     /// A device sends `PENDING_ACK` only once enabled. Without it, a command
-    /// that takes longer than the acknowledgement timeout — a flash write, a
-    /// mode change — is retried as though lost, and may run twice. A write,
-    /// so it needs control privilege.
+    /// that takes longer than [`consts::REPEAT_AFTER`] — a flash write, a mode
+    /// change — is sent again as though lost, and may run twice. A write, so it
+    /// needs control privilege.
+    ///
+    /// Unless it fails, it also sets when a command without an answer is sent
+    /// again ([`Self::set_repeat_after`]): with `PENDING_ACK` on, the device
+    /// answers or asks for more time within `GevGVCPPendingTimeout`, so soon
+    /// after that the command or its answer is lost. Without such a promise it
+    /// is after [`consts::REPEAT_AFTER`].
     pub async fn enable_pending_ack(&mut self) -> Result<bool, GigeError> {
         if !self.gvcp_capability().await?.pending_ack() {
+            self.repeat_after = Some(consts::REPEAT_AFTER);
             return Ok(false);
         }
         let config = self.read_u32(consts::GVCP_CONFIGURATION).await?;
@@ -2148,7 +2225,11 @@ impl GigeDevice {
             )
             .await?;
         }
-        debug!(addr = %self.remote, "PENDING_ACK enabled");
+        self.repeat_after = Some(match self.read_u32(consts::PENDING_TIMEOUT).await {
+            Ok(ms @ 1..) => Duration::from_millis(ms.into()) + consts::ANSWER_MARGIN,
+            _ => consts::REPEAT_AFTER,
+        });
+        debug!(addr = %self.remote, repeat_after = ?self.repeat_after, "PENDING_ACK enabled");
         Ok(true)
     }
 
@@ -2437,6 +2518,204 @@ mod tests {
             socket.try_recv(&mut buffer).expect("retry");
         }
         assert!(socket.try_recv(&mut buffer).is_err());
+    }
+
+    /// A device that answers as `reply` says: with a payload, or, for `None`,
+    /// not at all. Returns everything it was sent, once it has been quiet for
+    /// 300 ms.
+    async fn scripted_device(
+        mut reply: impl FnMut(u16, &[u8]) -> Option<Vec<u8>> + Send + 'static,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let address = socket.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let (mut buffer, mut seen) = ([0u8; 2048], Vec::new());
+            let quiet = Duration::from_millis(300);
+            while let Ok(received) = time::timeout(quiet, socket.recv_from(&mut buffer)).await {
+                let (length, peer) = received.expect("request");
+                let command = u16::from_be_bytes([buffer[2], buffer[3]]);
+                if let Some(answer) = reply(command, &buffer[8..length]) {
+                    let mut ack = vec![0, 0];
+                    ack.extend_from_slice(&(command + 1).to_be_bytes());
+                    ack.extend_from_slice(&(answer.len() as u16).to_be_bytes());
+                    ack.extend_from_slice(&buffer[6..8]);
+                    ack.extend_from_slice(&answer);
+                    socket.send_to(&ack, peer).await.expect("ack");
+                }
+                seen.push(buffer[..length].to_vec());
+            }
+            seen
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn a_command_without_an_answer_is_sent_again_within_the_attempt() {
+        let mut copies = 0;
+        let (address, server) = scripted_device(move |_, _| {
+            copies += 1;
+            (copies == 4).then(|| 7u32.to_be_bytes().to_vec())
+        })
+        .await;
+        let mut device = GigeDevice::open(address).await.expect("open");
+        device.set_repeat_after(Some(Duration::from_millis(20)));
+        let started = time::Instant::now();
+        assert_eq!(device.read_register(0x2000).await.expect("read"), 7);
+        // After 20, 60 and 140 ms.
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(140), "{took:?}");
+        assert!(took < consts::CONTROL_TIMEOUT, "{took:?}");
+        let seen = server.await.expect("server");
+        assert_eq!(seen.len(), 4);
+        assert!(
+            seen.iter().all(|copy| *copy == seen[0]),
+            "a repeat is the same datagram, request ID included: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeats_do_not_make_an_attempt_longer() {
+        let (address, server) = scripted_device(|_, _| None).await;
+        let mut device = GigeDevice::open(address).await.expect("open");
+        device.set_control_timeout(Duration::from_millis(200));
+        device.set_repeat_after(Some(Duration::from_millis(80)));
+        // A repeat refreshes the camera's heartbeat too, so none is due.
+        device.set_inflight_keepalive_period(Some(Duration::from_millis(150)));
+        let started = time::Instant::now();
+        let result = device.read_register(0x2000).await;
+        assert!(matches!(result, Err(GigeError::Timeout)), "{result:?}");
+        // Four times 200 ms, and 170 ms of backoff at most.
+        assert!(started.elapsed() < Duration::from_millis(1200));
+        // The second repeat of an attempt would be due after 240 ms.
+        let seen = server.await.expect("server");
+        assert_eq!(seen.len(), 2 * consts::MAX_RETRIES);
+        assert!(seen.iter().all(|copy| *copy == seen[0]), "{seen:?}");
+    }
+
+    /// TC-26 with repeats: a device that is out of reach for a moment may be at work
+    /// on the command. So the ICMP errors of repeats and heartbeats do not end the
+    /// attempt.
+    #[tokio::test]
+    async fn an_unreachable_moment_between_repeats_does_not_end_the_attempt() {
+        // Due at the same time, a repeat can meet the error of a heartbeat.
+        for heartbeat in [None, Some(Duration::from_millis(20))] {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+            let address = peer.local_addr().expect("address");
+            let mut device = GigeDevice::open(address).await.expect("open");
+            device.set_control_timeout(Duration::from_secs(2));
+            device.set_repeat_after(Some(Duration::from_millis(20)));
+            device.set_inflight_keepalive_period(heartbeat);
+            let server = tokio::spawn(async move {
+                let mut buffer = [0u8; 2048];
+                let (_, controller) = peer.recv_from(&mut buffer).await.expect("request");
+                let id = [buffer[6], buffer[7]];
+                drop(peer);
+                time::sleep(Duration::from_millis(400)).await;
+                let peer = UdpSocket::bind(address).await.expect("back");
+                let ack = [&[0, 0, 0, 0x81, 0, 4], &id[..], &7u32.to_be_bytes()].concat();
+                peer.send_to(&ack, controller).await.expect("ack");
+                time::sleep(Duration::from_millis(100)).await;
+            });
+            assert_eq!(device.read_register(0x2000).await.expect("read"), 7);
+            server.await.expect("server");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_is_not_sent_again_after_a_heartbeat() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let mut device = GigeDevice::open(peer.local_addr().expect("address"))
+            .await
+            .expect("open");
+        device.set_control_timeout(Duration::from_secs(3));
+        // Repeats after 100 and 300 ms, a heartbeat after 550 ms, and no repeat
+        // after 700 ms.
+        device.set_repeat_after(Some(Duration::from_millis(100)));
+        device.set_inflight_keepalive_period(Some(Duration::from_millis(250)));
+        let server = tokio::spawn(async move {
+            let (mut buffer, mut ids) = ([0u8; 2048], Vec::new());
+            let end = time::Instant::now() + Duration::from_millis(950);
+            let mut controller = None;
+            while let Ok(got) = time::timeout_at(end, peer.recv_from(&mut buffer)).await {
+                controller = Some(got.expect("request").1);
+                ids.push([buffer[6], buffer[7]]);
+            }
+            let ack = [&[0, 0, 0, 0x81, 0, 4], &ids[0][..], &7u32.to_be_bytes()].concat();
+            let controller = controller.expect("a request");
+            peer.send_to(&ack, controller).await.expect("ack");
+            ids
+        });
+        assert_eq!(device.read_register(0x2000).await.expect("read"), 7);
+        let ids = server.await.expect("server");
+        let copies = ids.iter().take_while(|id| **id == ids[0]).count();
+        assert_eq!(copies, 3, "{ids:?}");
+        assert!(ids.len() > 3, "no heartbeat: {ids:?}");
+        assert!(!ids[3..].contains(&ids[0]), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn an_absent_device_fails_long_before_the_timeout() {
+        let closed = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let address = closed.local_addr().expect("address");
+        drop(closed);
+        let mut device = GigeDevice::open(address).await.expect("open");
+        device.set_control_timeout(Duration::from_secs(30));
+        device.set_repeat_after(Some(Duration::from_secs(10)));
+        let read = time::timeout(Duration::from_secs(5), device.read_register(0x2000));
+        let result = read
+            .await
+            .expect("an ICMP error should have ended every wait");
+        assert!(matches!(result, Err(GigeError::Io(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_device_that_has_asked_for_time_is_not_sent_the_command_again() {
+        let payload = 0u32.to_be_bytes().to_vec();
+        let (address, server) = delayed_control_ack(0x0082, payload, true).await;
+        let mut device = GigeDevice::open(address).await.expect("open");
+        device.set_control_timeout(Duration::from_secs(2));
+        device.set_repeat_after(Some(Duration::from_millis(100)));
+        device.write_register(0x2000, 1).await.expect("write");
+        assert_eq!(server.await.expect("server"), 1, "request was resent");
+    }
+
+    #[tokio::test]
+    async fn a_command_is_sent_again_after_the_time_the_device_promises() {
+        // Capability, GevGVCPPendingTimeout in ms, and when to send again.
+        for (capability, promised, expected) in [
+            (0x20, 20, 60),
+            (0x20, 300, 340),
+            (0x20, 0, 200),
+            (0, 20, 200),
+        ] {
+            let (address, _server) = scripted_device(move |command, payload| {
+                let value = match (command, &payload[..4]) {
+                    (0x0082, _) => 1,
+                    (_, [0, 0, 0x09, 0x34]) => capability,
+                    (_, [0, 0, 0x09, 0x58]) => promised,
+                    _ => 0u32,
+                };
+                Some(value.to_be_bytes().to_vec())
+            })
+            .await;
+            let mut device = GigeDevice::open(address).await.expect("open");
+            assert_eq!(device.repeat_after(), None);
+            let enabled = device.enable_pending_ack().await.expect("enable");
+            assert_eq!(enabled, capability != 0);
+            assert_eq!(
+                device.repeat_after(),
+                Some(Duration::from_millis(expected)),
+                "capability {capability:#x}, {promised} ms promised"
+            );
+            device.set_repeat_after(Some(Duration::ZERO));
+            assert_eq!(device.repeat_after(), None);
+        }
+        // A failure changes nothing.
+        let (address, _server) = scripted_device(|_, _| None).await;
+        let mut device = GigeDevice::open(address).await.expect("open");
+        device.set_control_timeout(Duration::from_millis(20));
+        assert!(device.enable_pending_ack().await.is_err());
+        assert_eq!(device.repeat_after(), None);
     }
 
     /// A Discovery ACK payload written out from the specification's field

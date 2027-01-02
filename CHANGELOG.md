@@ -16,6 +16,14 @@ release opens with what to read before upgrading.
   refused the keepalive's probes instead of letting them time out,
   `GigeRegisterIo::keepalive_unanswered` stayed at 0, and Viva Studio could go
   on showing the camera as connected ([#289]).
+- **A lost command, or a lost answer to one, no longer costs half a second.** The
+  library now sends the command again after 60 ms if the camera has `PENDING_ACK`
+  and promises to answer within 20 ms, as the FLIR cameras we tried do, and after
+  200 ms if it has none. It was 500 ms for all. While several cameras filled a
+  link, a software trigger could be late by that much. In Rust,
+  `GigeDevice::set_repeat_after` changes the time or turns this off ([#292]).
+
+[#292]: https://github.com/VitalyVorobyev/viva-genicam/pull/292
 
 ## Releases
 
